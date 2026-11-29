@@ -10,9 +10,11 @@ import {
   runTransaction,
   writeBatch,
   query,
+  where,
   orderBy,
   limit,
   increment,
+  deleteDoc,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from '../config/firebase';
 import { useAuth } from './AuthContext';
@@ -92,6 +94,7 @@ import {
   removeOfflineMutation,
   updateOfflineMutationStatus,
   getOfflinePendingCount,
+  OfflineMutation,
 } from '../utils/offlineStorage';
 import {
   buildSanitizedBackup,
@@ -136,6 +139,20 @@ export interface PaymentEntryInput {
   receivedCash?: number;
   sinpeReference?: string;
   cardAuthCode?: string;
+}
+
+export interface ReportRangeData {
+  orders: RestaurantOrder[];
+  payments: PaymentRecord[];
+  purchases: PurchaseRecord[];
+  expenses: OperatingExpense[];
+  source: 'firestore' | 'live_cache';
+  fetchedAt: string;
+}
+
+export interface OfflineQueueDetails {
+  orders: RestaurantOrder[];
+  mutations: OfflineMutation[];
 }
 
 const CLOSED_PLACEHOLDER_REGISTER = (dateStr: string): CashRegister => ({
@@ -297,11 +314,22 @@ interface POSContextType {
     notes?: string
   ) => Promise<void>;
   updateInventoryStock: (itemId: string, newStock: number, reason: string) => Promise<void>;
+  saveInventoryItem: (
+    item: Omit<InventoryItem, 'id' | 'updatedAt'> & { id?: string }
+  ) => Promise<InventoryItem>;
 
   // Expenses
   expenses: OperatingExpense[];
   addExpense: (expense: Omit<OperatingExpense, 'id' | 'createdAt' | 'status'>) => Promise<void>;
+  updateExpense: (
+    expenseId: string,
+    updates: Partial<Omit<OperatingExpense, 'id' | 'createdAt'>>
+  ) => Promise<void>;
+  deleteExpense: (expenseId: string) => Promise<void>;
   markExpensePaid: (expenseId: string, method: PaymentMethod, fromCash: boolean) => Promise<void>;
+
+  // Historical Financial Reports (Unbounded by live 250-doc listener)
+  fetchReportRangeData: (startDate: string, endDate: string) => Promise<ReportRangeData>;
 
   // Audit Logs
   auditLogs: AuditLog[];
@@ -324,6 +352,9 @@ interface POSContextType {
   isOnline: boolean;
   pendingOfflineCount: number;
   syncOfflineQueue: () => Promise<void>;
+  getOfflineQueueDetails: () => Promise<OfflineQueueDetails>;
+  discardOfflineOrder: (orderId: string) => Promise<void>;
+  discardOfflineMutation: (mutationId: string) => Promise<void>;
 }
 
 const POSContext = createContext<POSContextType | undefined>(undefined);
@@ -1083,6 +1114,26 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const remaining = await getOfflinePendingCount();
     setPendingOfflineCount(remaining);
   }, [currentUser, isStaff, activeCashRegister?.id, getActorName]);
+
+  const getOfflineQueueDetails = useCallback(async (): Promise<OfflineQueueDetails> => {
+    const [queuedOrders, queuedMutations] = await Promise.all([
+      getOfflineOrders(),
+      getOfflineMutations(),
+    ]);
+    return { orders: queuedOrders, mutations: queuedMutations };
+  }, []);
+
+  const discardOfflineOrder = useCallback(async (orderId: string) => {
+    await removeOfflineOrder(orderId);
+    const remaining = await getOfflinePendingCount();
+    setPendingOfflineCount(remaining);
+  }, []);
+
+  const discardOfflineMutation = useCallback(async (mutationId: string) => {
+    await removeOfflineMutation(mutationId);
+    const remaining = await getOfflinePendingCount();
+    setPendingOfflineCount(remaining);
+  }, []);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -3367,6 +3418,67 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
+  const saveInventoryItem = async (
+    itemInput: Omit<InventoryItem, 'id' | 'updatedAt'> & { id?: string }
+  ): Promise<InventoryItem> => {
+    if (!isAdmin) throw new Error('Solo el administrador puede crear o editar insumos.');
+    const cleanName = itemInput.name.trim();
+    if (!cleanName) throw new Error('El nombre del insumo es obligatorio.');
+    const cleanStock = Math.max(0, Math.round((Number(itemInput.currentStock) || 0) * 1000) / 1000);
+    const cleanMinStock =
+      itemInput.minStock !== undefined && itemInput.minStock !== null
+        ? Math.max(0, Math.round((Number(itemInput.minStock) || 0) * 1000) / 1000)
+        : 0;
+    const cleanAvgCost = Math.max(0, Math.round((Number(itemInput.averageCost) || 0) * 100) / 100);
+    const nowIso = new Date().toISOString();
+
+    const isNew = !itemInput.id;
+    const id = itemInput.id || `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const existing = inventory.find(i => i.id === id);
+
+    const nextItem: InventoryItem = {
+      ...(existing || {}),
+      ...itemInput,
+      id,
+      name: cleanName,
+      currentStock: isNew ? cleanStock : existing ? existing.currentStock : cleanStock,
+      minStock: cleanMinStock,
+      averageCost: cleanAvgCost,
+      lastPurchaseCost: itemInput.lastPurchaseCost ?? existing?.lastPurchaseCost ?? cleanAvgCost,
+      updatedAt: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'inventory_items', id), sanitizeForFirestore(nextItem), { merge: true });
+    if (isNew && cleanStock > 0) {
+      const movId = `inv_init_${id}`;
+      batch.set(
+        doc(db, 'inventory_movements', movId),
+        sanitizeForFirestore({
+          id: movId,
+          itemId: id,
+          itemName: cleanName,
+          type: 'adjustment',
+          quantity: cleanStock,
+          previousStock: 0,
+          newStock: cleanStock,
+          reason: 'Alta inicial de insumo en inventario',
+          performedBy: getActorName(),
+          createdAt: nowIso,
+        })
+      );
+    }
+    await batch.commit();
+    await addAuditLog(
+      'inventory_adjustment',
+      'inventory_items',
+      id,
+      isNew ? `Alta de insumo: ${cleanName}` : `Edición de insumo: ${cleanName}`,
+      `Unidad: ${nextItem.unit}, Stock mínimo: ${cleanMinStock}, Costo promedio: ₡${cleanAvgCost}`
+    );
+    return nextItem;
+  };
+
   // ------------------------------------------------------------------------
   // SUPPLIERS & PURCHASES WITH CREDIT (CxP) & STRICT OPEN-REGISTER CHECK
   // ------------------------------------------------------------------------
@@ -3678,6 +3790,48 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await addAuditLog('add_expense', 'operating_expenses', id, `Gasto registrado: ${expense.name}`);
   };
 
+  const updateExpense = async (
+    expenseId: string,
+    updates: Partial<Omit<OperatingExpense, 'id' | 'createdAt'>>
+  ) => {
+    if (!isAdmin) throw new Error('Solo el administrador puede editar gastos operativos.');
+    const existing = expenses.find(e => e.id === expenseId);
+    if (!existing) throw new Error('Gasto operativo no encontrado.');
+    if (existing.status === 'paid') {
+      throw new Error('No se puede editar un gasto ya pagado para preservar la integridad contable.');
+    }
+    const cleanPatch = sanitizeForFirestore({
+      ...updates,
+      name: updates.name !== undefined ? updates.name.trim() : existing.name,
+      amount: updates.amount !== undefined ? Math.max(0, Number(updates.amount) || 0) : existing.amount,
+    });
+    await updateDoc(doc(db, 'operating_expenses', expenseId), cleanPatch);
+    await addAuditLog(
+      'add_expense',
+      'operating_expenses',
+      expenseId,
+      `Edición de gasto: ${cleanPatch.name || existing.name}`,
+      `Monto: ₡${cleanPatch.amount ?? existing.amount}`
+    );
+  };
+
+  const deleteExpense = async (expenseId: string) => {
+    if (!isAdmin) throw new Error('Solo el administrador puede eliminar gastos operativos.');
+    const existing = expenses.find(e => e.id === expenseId);
+    if (!existing) throw new Error('Gasto operativo no encontrado.');
+    if (existing.status === 'paid') {
+      throw new Error('No se puede eliminar un gasto ya pagado.');
+    }
+    await addAuditLog(
+      'add_expense',
+      'operating_expenses',
+      expenseId,
+      `Eliminación de gasto pendiente: ${existing.name}`,
+      `Monto eliminado: ₡${existing.amount}`
+    );
+    await deleteDoc(doc(db, 'operating_expenses', expenseId));
+  };
+
   const markExpensePaid = async (expenseId: string, method: PaymentMethod, fromCash: boolean) => {
     if (!isAdmin) throw new Error('Solo el administrador puede marcar gastos como pagados.');
     const exp = expenses.find(e => e.id === expenseId);
@@ -3729,9 +3883,123 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       'pay_expense',
       'operating_expenses',
       expenseId,
-      `Pago de gasto: ${exp.name} (₡${exp.amount})`
+      `Pago de gasto: ${exp.name} (₡${exp.amount}, ${method.toUpperCase()})`
     );
   };
+
+  // ------------------------------------------------------------------------
+  // HISTORICAL FINANCIAL REPORTS (UNBOUNDED BY LIVE 250-DOC LISTENER)
+  // ------------------------------------------------------------------------
+  const fetchReportRangeData = useCallback(
+    async (startDate: string, endDate: string): Promise<ReportRangeData> => {
+      const nowIso = new Date().toISOString();
+      if (!currentUser || !auth.currentUser || !isAdmin || !isOnline) {
+        return {
+          orders,
+          payments,
+          purchases,
+          expenses,
+          source: 'live_cache',
+          fetchedAt: nowIso,
+        };
+      }
+
+      try {
+        // Costa Rica is UTC-6 year-round; pad UTC window by +/-1 day to capture all local CR timestamps safely
+        const startBound = new Date(`${startDate}T00:00:00-06:00`);
+        const endBound = new Date(`${endDate}T23:59:59.999-06:00`);
+        const startUtcIso = Number.isNaN(startBound.getTime())
+          ? `${startDate}T00:00:00.000Z`
+          : startBound.toISOString();
+        const endUtcIso = Number.isNaN(endBound.getTime())
+          ? `${endDate}T23:59:59.999Z`
+          : endBound.toISOString();
+
+        const [ordersByOpDateSnap, ordersByCreatedSnap, paymentsSnap, purchasesSnap, expensesSnap] =
+          await Promise.all([
+            getDocs(
+              query(
+                collection(db, 'orders'),
+                where('operationalDate', '>=', startDate),
+                where('operationalDate', '<=', endDate),
+                orderBy('operationalDate', 'desc'),
+                limit(5000)
+              )
+            ),
+            getDocs(
+              query(
+                collection(db, 'orders'),
+                where('createdAt', '>=', startUtcIso),
+                where('createdAt', '<=', endUtcIso),
+                orderBy('createdAt', 'desc'),
+                limit(5000)
+              )
+            ),
+            getDocs(
+              query(
+                collection(db, 'payments'),
+                where('createdAt', '>=', startUtcIso),
+                where('createdAt', '<=', endUtcIso),
+                orderBy('createdAt', 'desc'),
+                limit(5000)
+              )
+            ),
+            getDocs(
+              query(
+                collection(db, 'purchases'),
+                where('date', '>=', startDate),
+                where('date', '<=', endDate),
+                orderBy('date', 'desc'),
+                limit(2000)
+              )
+            ),
+            getDocs(query(collection(db, 'operating_expenses'), limit(1000))),
+          ]);
+
+        const mergedOrdersMap = new Map<string, RestaurantOrder>();
+        const ingestOrder = (d: { id: string; data: () => any }) => {
+          const raw = d.data() as RestaurantOrder;
+          mergedOrdersMap.set(d.id, {
+            ...raw,
+            id: d.id,
+            operationalStatus: resolveOperationalStatus(raw),
+            financialStatus: resolveFinancialStatus(raw),
+          });
+        };
+        ordersByOpDateSnap.docs.forEach(ingestOrder);
+        ordersByCreatedSnap.docs.forEach(ingestOrder);
+
+        return {
+          orders: Array.from(mergedOrdersMap.values()),
+          payments: paymentsSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as Omit<PaymentRecord, 'id'>),
+          })),
+          purchases: purchasesSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as Omit<PurchaseRecord, 'id'>),
+          })),
+          expenses: expensesSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as Omit<OperatingExpense, 'id'>),
+          })),
+          source: 'firestore',
+          fetchedAt: new Date().toISOString(),
+        };
+      } catch (err) {
+        console.warn('[fetchReportRangeData] Fallback a caché en vivo:', err);
+        return {
+          orders,
+          payments,
+          purchases,
+          expenses,
+          source: 'live_cache',
+          fetchedAt: nowIso,
+        };
+      }
+    },
+    [currentUser, isAdmin, isOnline, orders, payments, purchases, expenses]
+  );
 
   // ------------------------------------------------------------------------
   // SANITIZED BACKUP & CHUNKED VALIDATED RESTORE
@@ -3865,9 +4133,13 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addPurchase,
         recordCreditPurchasePayment,
         updateInventoryStock,
+        saveInventoryItem,
         expenses,
         addExpense,
+        updateExpense,
+        deleteExpense,
         markExpensePaid,
+        fetchReportRangeData,
         auditLogs,
         addAuditLog,
         exportDataBackup,
@@ -3876,6 +4148,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isOnline,
         pendingOfflineCount,
         syncOfflineQueue,
+        getOfflineQueueDetails,
+        discardOfflineOrder,
+        discardOfflineMutation,
       }}
     >
       {children}

@@ -33,10 +33,12 @@ export const CashRegisterView: React.FC = () => {
     staleOpenRegisters,
     cashRegistersHistory,
     cashMovements,
+    payments,
     openNewDayRegister,
     closeCashRegister,
     reopenCashRegister,
     recordCashDrawerMovement,
+    refundPayment,
     restaurantConfig,
   } = usePOS();
   const { isAdmin } = useAuth();
@@ -57,6 +59,11 @@ export const CashRegisterView: React.FC = () => {
   // Reopen modal
   const [reopenTargetId, setReopenTargetId] = useState<string | null>(null);
   const [reopenReason, setReopenReason] = useState<string>('');
+
+  // Admin Refund modal
+  const [refundTargetPaymentId, setRefundTargetPaymentId] = useState<string | null>(null);
+  const [refundReason, setRefundReason] = useState<string>('');
+  const [isRefunding, setIsRefunding] = useState(false);
 
   const expectedCash = activeCashRegister ? calculateExpectedCash(activeCashRegister) : 0;
 
@@ -135,6 +142,35 @@ export const CashRegisterView: React.FC = () => {
       setFeedback({ type: 'err', text: err?.message || 'Error reabriendo turno.' });
     }
   };
+
+  const handleConfirmRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundTargetPaymentId || !refundReason.trim()) return;
+    setIsRefunding(true);
+    setFeedback(null);
+    try {
+      const res = await refundPayment(refundTargetPaymentId, refundReason.trim());
+      if (res.success) {
+        setFeedback({
+          type: 'ok',
+          text: 'Reembolso registrado correctamente y reflejado en caja y auditoría.',
+        });
+        setRefundTargetPaymentId(null);
+        setRefundReason('');
+      } else {
+        setFeedback({ type: 'err', text: res.error || 'No se pudo procesar el reembolso.' });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Error procesando reembolso.' });
+    } finally {
+      setIsRefunding(false);
+    }
+  };
+
+  const recentPayments = payments
+    .filter(p => !activeCashRegister || p.registerId === activeCashRegister.id || p.status === 'refunded')
+    .slice(0, 40);
+  const refundTargetPayment = payments.find(p => p.id === refundTargetPaymentId) || null;
 
   const filteredMovements = cashMovements.filter(
     m =>
@@ -536,6 +572,94 @@ export const CashRegisterView: React.FC = () => {
           </div>
         </div>
 
+        {/* Recent Payments & Admin Refunds */}
+        <div className="bg-white rounded-3xl p-5 border border-gray-200 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-black text-base text-gray-900">
+                Cobros Registrados {isAdmin ? 'y Reembolsos' : ''}
+              </h3>
+              <p className="text-[11px] text-gray-500">
+                {activeCashRegister
+                  ? `Pagos del turno ${activeCashRegister.date}.`
+                  : 'Últimos pagos registrados.'}{' '}
+                {isAdmin ? 'Solo el administrador puede emitir reembolsos auditados.' : ''}
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-gray-50 border-b border-gray-200 text-gray-500 uppercase text-[10px]">
+                <tr>
+                  <th className="py-2 px-3">Fecha</th>
+                  <th className="py-2 px-3">Orden</th>
+                  <th className="py-2 px-3">Método</th>
+                  <th className="py-2 px-3">Referencia</th>
+                  <th className="py-2 px-3">Estado</th>
+                  <th className="py-2 px-3 text-right">Monto</th>
+                  {isAdmin && <th className="py-2 px-3 text-right">Acción</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {recentPayments.length === 0 ? (
+                  <tr>
+                    <td colSpan={isAdmin ? 7 : 6} className="py-6 text-center text-gray-400">
+                      Sin cobros registrados en este turno.
+                    </td>
+                  </tr>
+                ) : (
+                  recentPayments.map(pay => (
+                    <tr key={pay.id} className="hover:bg-gray-50">
+                      <td className="py-2 px-3 whitespace-nowrap text-gray-600">
+                        {formatDateTime(pay.createdAt)}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-gray-900">{pay.orderNumber}</td>
+                      <td className="py-2 px-3 uppercase font-bold text-[10px]">{pay.method}</td>
+                      <td className="py-2 px-3 text-gray-500">
+                        {pay.sinpeReference || pay.cardAuthCode || '—'}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            pay.status === 'confirmed'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {pay.status === 'confirmed' ? 'Confirmado' : 'Reembolsado'}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right font-black text-gray-900">
+                        {formatCRC(pay.amount)}
+                      </td>
+                      {isAdmin && (
+                        <td className="py-2 px-3 text-right">
+                          {pay.status === 'confirmed' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRefundTargetPaymentId(pay.id);
+                                setRefundReason('');
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] cursor-pointer"
+                            >
+                              Reembolsar
+                            </button>
+                          ) : (
+                            <span className="text-[10px] text-gray-400">
+                              {pay.refundReason || 'Revertido'}
+                            </span>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
         {/* Closed Shifts History & Thermal Print / Audited Reopen */}
         <div className="bg-white rounded-3xl p-5 border border-gray-200 shadow-xs space-y-3">
           <h3 className="font-black text-base text-gray-900">Historial de Turnos de Caja</h3>
@@ -689,6 +813,63 @@ export const CashRegisterView: React.FC = () => {
                 className="flex-1 py-2.5 rounded-xl bg-amber-600 text-white font-bold text-xs cursor-pointer"
               >
                 Reabrir Turno
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {/* Modal: Audited Refund (Admin) */}
+      {refundTargetPayment && (
+        <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmRefund}
+            className="bg-white rounded-3xl max-w-sm w-full p-6 space-y-4 shadow-2xl"
+          >
+            <h3 className="font-black text-lg text-gray-900 flex items-center gap-2">
+              <RotateCcw className="w-5 h-5 text-rose-600" />
+              Reembolsar Pago
+            </h3>
+            <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs space-y-1 text-rose-950">
+              <div>
+                Orden: <strong>{refundTargetPayment.orderNumber}</strong>
+              </div>
+              <div>
+                Método: <strong className="uppercase">{refundTargetPayment.method}</strong> • Monto:{' '}
+                <strong>{formatCRC(refundTargetPayment.amount)}</strong>
+              </div>
+              {refundTargetPayment.method === 'efectivo' && (
+                <div className="text-[11px] text-rose-700 font-semibold">
+                  Se descontará automáticamente del efectivo esperado de la caja abierta.
+                </div>
+              )}
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1">
+                Motivo del reembolso (Auditoría obligatoria) *
+              </label>
+              <input
+                type="text"
+                required
+                value={refundReason}
+                onChange={e => setRefundReason(e.target.value)}
+                placeholder="Ej. Cobro duplicado, devolución autorizada..."
+                className="w-full px-3 py-2 rounded-xl border border-gray-300 text-xs"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setRefundTargetPaymentId(null)}
+                className="flex-1 py-2.5 rounded-xl bg-gray-100 text-gray-700 font-bold text-xs cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isRefunding}
+                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+              >
+                {isRefunding ? 'Procesando...' : 'Confirmar Reembolso'}
               </button>
             </div>
           </form>

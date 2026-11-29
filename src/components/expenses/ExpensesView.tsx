@@ -1,30 +1,47 @@
 import React, { useState } from 'react';
 import { usePOS } from '../../context/POSContext';
 import { useAuth } from '../../context/AuthContext';
-import { OperatingExpense, ExpenseFrequency } from '../../types';
+import { OperatingExpense, ExpenseFrequency, PaymentMethod } from '../../types';
 import { formatCRC, formatDate, getCostaRicaDateString } from '../../utils/formatters';
 import {
-  PiggyBank,
   Plus,
   AlertTriangle,
   Calendar,
   CheckCircle,
-  Clock,
   Lock,
-  Coins,
+  Edit2,
+  Trash2,
 } from 'lucide-react';
 
+type ExpensePaymentOption = Exclude<PaymentMethod, 'mixto'>;
+
+const PAYMENT_METHOD_LABELS: Record<string, string> = {
+  efectivo: 'Efectivo',
+  sinpe: 'SINPE Móvil',
+  tarjeta: 'Tarjeta / Transferencia',
+};
+
 export const ExpensesView: React.FC = () => {
-  const { expenses, addExpense, markExpensePaid, hasOpenCashRegister } = usePOS();
+  const { expenses, addExpense, updateExpense, deleteExpense, markExpensePaid, hasOpenCashRegister } =
+    usePOS();
   const { isAdmin } = useAuth();
 
-  const [isAddOpen, setIsAddOpen] = useState(false);
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingExpense, setEditingExpense] = useState<OperatingExpense | null>(null);
   const [name, setName] = useState('');
   const [category, setCategory] = useState<OperatingExpense['category']>('electricidad');
   const [amount, setAmount] = useState<number>(50000);
   const [frequency, setFrequency] = useState<ExpenseFrequency>('mensual');
   const [dueDate, setDueDate] = useState(getCostaRicaDateString());
+  const [paymentMethod, setPaymentMethod] = useState<ExpensePaymentOption>('efectivo');
   const [paidFromCash, setPaidFromCash] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const [confirmingPayId, setConfirmingPayId] = useState<string | null>(null);
+  const [payMethodChoice, setPayMethodChoice] = useState<ExpensePaymentOption>('efectivo');
+  const [payFromCashChoice, setPayFromCashChoice] = useState<boolean>(true);
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   if (!isAdmin) {
@@ -44,14 +61,14 @@ export const ExpensesView: React.FC = () => {
   }
 
   const todayStr = getCostaRicaDateString();
-  const today = new Date(todayStr);
+  const today = new Date(`${todayStr}T00:00:00`);
 
   const getExpenseStatus = (exp: OperatingExpense) => {
     if (exp.status === 'paid') {
       return { label: 'Pagado', color: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
     }
 
-    const due = new Date(exp.dueDate);
+    const due = new Date(`${exp.dueDate}T00:00:00`);
     const diffTime = due.getTime() - today.getTime();
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
 
@@ -81,25 +98,129 @@ export const ExpensesView: React.FC = () => {
     };
   };
 
-  const [confirmingPayId, setConfirmingPayId] = useState<string | null>(null);
-
-  const handleCreateExpense = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim() || amount <= 0) return;
-
-    addExpense({
-      name: name.trim(),
-      category,
-      amount,
-      paymentMethod: 'efectivo',
-      paidFromCashRegister: paidFromCash,
-      frequency,
-      dueDate,
-      nextDueDate: dueDate,
-    });
-
+  const openCreateModal = () => {
+    setEditingExpense(null);
     setName('');
-    setIsAddOpen(false);
+    setCategory('electricidad');
+    setAmount(50000);
+    setFrequency('mensual');
+    setDueDate(getCostaRicaDateString());
+    setPaymentMethod('efectivo');
+    setPaidFromCash(true);
+    setIsModalOpen(true);
+  };
+
+  const openEditModal = (exp: OperatingExpense) => {
+    setEditingExpense(exp);
+    setName(exp.name);
+    setCategory(exp.category);
+    setAmount(exp.amount);
+    setFrequency(exp.frequency);
+    setDueDate(exp.dueDate);
+    const normalizedMethod: ExpensePaymentOption =
+      exp.paymentMethod === 'sinpe' || exp.paymentMethod === 'tarjeta'
+        ? exp.paymentMethod
+        : 'efectivo';
+    setPaymentMethod(normalizedMethod);
+    setPaidFromCash(normalizedMethod === 'efectivo' ? exp.paidFromCashRegister : false);
+    setIsModalOpen(true);
+  };
+
+  const handlePaymentMethodChange = (nextMethod: ExpensePaymentOption) => {
+    setPaymentMethod(nextMethod);
+    if (nextMethod !== 'efectivo') {
+      setPaidFromCash(false);
+    }
+  };
+
+  const handleSubmitExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || amount <= 0 || isSubmitting) return;
+    setIsSubmitting(true);
+
+    const effectivePaidFromCash = paymentMethod === 'efectivo' ? paidFromCash : false;
+
+    try {
+      if (editingExpense) {
+        await updateExpense(editingExpense.id, {
+          name: name.trim(),
+          category,
+          amount,
+          paymentMethod,
+          paidFromCashRegister: effectivePaidFromCash,
+          frequency,
+          dueDate,
+          nextDueDate: dueDate,
+        });
+        setBanner({ type: 'success', text: `Gasto "${name.trim()}" actualizado correctamente.` });
+      } else {
+        await addExpense({
+          name: name.trim(),
+          category,
+          amount,
+          paymentMethod,
+          paidFromCashRegister: effectivePaidFromCash,
+          frequency,
+          dueDate,
+          nextDueDate: dueDate,
+        });
+        setBanner({ type: 'success', text: `Gasto "${name.trim()}" registrado correctamente.` });
+      }
+
+      setName('');
+      setEditingExpense(null);
+      setIsModalOpen(false);
+    } catch (err: any) {
+      setBanner({
+        type: 'error',
+        text: err?.message || 'No se pudo guardar el gasto operativo.',
+      });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleOpenConfirmPay = (exp: OperatingExpense) => {
+    setConfirmingDeleteId(null);
+    const initialMethod: ExpensePaymentOption =
+      exp.paymentMethod === 'sinpe' || exp.paymentMethod === 'tarjeta'
+        ? exp.paymentMethod
+        : 'efectivo';
+    setPayMethodChoice(initialMethod);
+    setPayFromCashChoice(initialMethod === 'efectivo' ? exp.paidFromCashRegister : false);
+    setConfirmingPayId(exp.id);
+  };
+
+  const handleConfirmPay = async (exp: OperatingExpense) => {
+    try {
+      const deductFromDrawer = payMethodChoice === 'efectivo' && payFromCashChoice;
+      await markExpensePaid(exp.id, payMethodChoice, deductFromDrawer);
+      setConfirmingPayId(null);
+      setBanner({
+        type: 'success',
+        text: `Gasto "${exp.name}" pagado por ${PAYMENT_METHOD_LABELS[payMethodChoice] || payMethodChoice}.`,
+      });
+    } catch (err: any) {
+      setConfirmingPayId(null);
+      setBanner({
+        type: 'error',
+        text: err?.message || 'No se pudo registrar el pago del gasto.',
+      });
+    }
+  };
+
+  const handleConfirmDelete = async (exp: OperatingExpense) => {
+    try {
+      await deleteExpense(exp.id);
+      setConfirmingDeleteId(null);
+      setBanner({ type: 'success', text: `Gasto "${exp.name}" eliminado.` });
+    } catch (err: any) {
+      setConfirmingDeleteId(null);
+      setBanner({
+        type: 'error',
+        text: err?.message || 'No se pudo eliminar el gasto.',
+      });
+    }
   };
 
   return (
@@ -121,8 +242,9 @@ export const ExpensesView: React.FC = () => {
           </div>
 
           <button
-            onClick={() => setIsAddOpen(true)}
-            className="flex items-center gap-1.5 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs shadow-md transition"
+            type="button"
+            onClick={openCreateModal}
+            className="flex items-center gap-1.5 px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-2xl font-bold text-xs shadow-md transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Registrar Nuevo Gasto</span>
@@ -138,7 +260,7 @@ export const ExpensesView: React.FC = () => {
             }`}
           >
             <span>{banner.text}</span>
-            <button type="button" onClick={() => setBanner(null)} className="underline ml-3">
+            <button type="button" onClick={() => setBanner(null)} className="underline ml-3 cursor-pointer">
               Cerrar
             </button>
           </div>
@@ -148,7 +270,7 @@ export const ExpensesView: React.FC = () => {
           <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl p-3.5 text-xs font-semibold flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
-              La caja diaria está cerrada. Los gastos marcados para descontar de caja solo podrán pagarse cuando abra la caja del día.
+              La caja diaria está cerrada. Los gastos marcados para descontar de caja solo podrán pagarse en efectivo cuando abra la caja del día (los pagos externos por SINPE o tarjeta sí pueden registrarse).
             </span>
           </div>
         )}
@@ -158,6 +280,7 @@ export const ExpensesView: React.FC = () => {
           {expenses.map(exp => {
             const statusInfo = getExpenseStatus(exp);
             const isPending = exp.status === 'pending';
+            const methodLabel = PAYMENT_METHOD_LABELS[exp.paymentMethod] || exp.paymentMethod || 'Efectivo';
 
             return (
               <div
@@ -185,57 +308,125 @@ export const ExpensesView: React.FC = () => {
                     <Calendar className="w-3.5 h-3.5 text-gray-400" />
                     <span>Fecha límite: {formatDate(exp.dueDate)}</span>
                   </div>
+                  <div className="text-[11px] text-gray-500 mt-1">
+                    Método: <strong className="text-gray-700">{methodLabel}</strong> •{' '}
+                    {exp.paidFromCashRegister ? 'Deduce de caja' : 'Pago externo'}
+                  </div>
                 </div>
 
-                <div className="mt-5 pt-3 border-t border-gray-100 flex items-center justify-between">
-                  <span className="text-[11px] text-gray-500">
-                    {exp.paidFromCashRegister ? 'Se deduce de caja general' : 'Pago externo'}
-                  </span>
+                <div className="mt-4 pt-3 border-t border-gray-100 space-y-2.5">
+                  {isPending && confirmingPayId === exp.id ? (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 space-y-2 text-xs">
+                      <div className="font-bold text-emerald-900">Confirmar pago del gasto</div>
+                      <select
+                        value={payMethodChoice}
+                        onChange={e => {
+                          const next = e.target.value as ExpensePaymentOption;
+                          setPayMethodChoice(next);
+                          if (next !== 'efectivo') setPayFromCashChoice(false);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-xl border border-emerald-300 bg-white text-xs font-semibold text-gray-800"
+                      >
+                        <option value="efectivo">Efectivo</option>
+                        <option value="sinpe">SINPE Móvil</option>
+                        <option value="tarjeta">Tarjeta / Transferencia</option>
+                      </select>
 
-                  {isPending ? (
-                    confirmingPayId === exp.id ? (
-                      <div className="flex items-center gap-1.5">
+                      {payMethodChoice === 'efectivo' && (
+                        <label className="flex items-center gap-2 text-[11px] font-semibold text-emerald-900 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={payFromCashChoice}
+                            onChange={e => setPayFromCashChoice(e.target.checked)}
+                            className="w-3.5 h-3.5 text-emerald-600 rounded border-emerald-300"
+                          />
+                          <span>Descontar del efectivo en caja</span>
+                        </label>
+                      )}
+
+                      <div className="flex items-center gap-1.5 pt-1">
                         <button
                           type="button"
-                          onClick={async () => {
-                            try {
-                              await markExpensePaid(exp.id, 'efectivo', exp.paidFromCashRegister);
-                              setConfirmingPayId(null);
-                              setBanner({ type: 'success', text: `Gasto "${exp.name}" marcado como pagado.` });
-                            } catch (err: any) {
-                              setConfirmingPayId(null);
-                              setBanner({
-                                type: 'error',
-                                text: err?.message || 'No se pudo registrar el pago del gasto.',
-                              });
-                            }
-                          }}
-                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-[11px] shadow-xs transition"
+                          onClick={() => handleConfirmPay(exp)}
+                          className="flex-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-[11px] shadow-xs transition cursor-pointer"
                         >
-                          Confirmar
+                          Confirmar Pago
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmingPayId(null)}
-                          className="px-2 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl font-bold text-[11px] transition"
+                          className="px-3 py-1.5 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-xl font-bold text-[11px] transition cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    </div>
+                  ) : isPending && confirmingDeleteId === exp.id ? (
+                    <div className="bg-red-50 border border-red-200 rounded-2xl p-3 flex items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-red-900 text-[11px]">¿Eliminar gasto?</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmDelete(exp)}
+                          className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-[11px] cursor-pointer"
+                        >
+                          Sí, eliminar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingDeleteId(null)}
+                          className="px-2.5 py-1 bg-white hover:bg-gray-100 text-gray-700 border border-gray-200 rounded-xl font-bold text-[11px] cursor-pointer"
                         >
                           No
                         </button>
                       </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmingPayId(exp.id)}
-                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs shadow-xs transition"
-                      >
-                        Marcar Pagado
-                      </button>
-                    )
+                    </div>
                   ) : (
-                    <span className="text-xs font-bold text-emerald-600 flex items-center gap-1">
-                      <CheckCircle className="w-4 h-4" />
-                      <span>Al día</span>
-                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      {isPending ? (
+                        <>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(exp)}
+                              className="p-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl transition cursor-pointer"
+                              title="Editar gasto"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmingPayId(null);
+                                setConfirmingDeleteId(exp.id);
+                              }}
+                              className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-xl transition cursor-pointer"
+                              title="Eliminar gasto pendiente"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenConfirmPay(exp)}
+                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs shadow-xs transition cursor-pointer"
+                          >
+                            Marcar Pagado
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="text-[11px] text-gray-400">
+                            {exp.lastPaidAt ? `Pagado: ${formatDate(exp.lastPaidAt.split('T')[0])}` : 'Registrado'}
+                          </span>
+                          <span className="text-xs font-bold text-emerald-600 flex items-center gap-1">
+                            <CheckCircle className="w-4 h-4" />
+                            <span>Al día</span>
+                          </span>
+                        </>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -244,14 +435,16 @@ export const ExpensesView: React.FC = () => {
         </div>
       </div>
 
-      {/* Modal: Add Expense */}
-      {isAddOpen && (
+      {/* Modal: Add / Edit Expense */}
+      {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
-            onSubmit={handleCreateExpense}
+            onSubmit={handleSubmitExpense}
             className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4"
           >
-            <h3 className="font-black text-lg text-gray-900">Nuevo Gasto Operativo</h3>
+            <h3 className="font-black text-lg text-gray-900">
+              {editingExpense ? 'Editar Gasto Operativo' : 'Nuevo Gasto Operativo'}
+            </h3>
 
             <div>
               <label className="block text-xs font-bold text-gray-700 mb-1">Nombre del Gasto</label>
@@ -270,7 +463,7 @@ export const ExpensesView: React.FC = () => {
                 <label className="block font-bold text-gray-700 mb-1">Categoría</label>
                 <select
                   value={category}
-                  onChange={e => setCategory(e.target.value as any)}
+                  onChange={e => setCategory(e.target.value as OperatingExpense['category'])}
                   className="w-full px-2 py-2 rounded-xl border border-gray-300 text-xs bg-white focus:outline-none"
                 >
                   <option value="alquiler">Alquiler</option>
@@ -295,7 +488,7 @@ export const ExpensesView: React.FC = () => {
                 <label className="block font-bold text-gray-700 mb-1">Frecuencia</label>
                 <select
                   value={frequency}
-                  onChange={e => setFrequency(e.target.value as any)}
+                  onChange={e => setFrequency(e.target.value as ExpenseFrequency)}
                   className="w-full px-2 py-2 rounded-xl border border-gray-300 text-xs bg-white focus:outline-none"
                 >
                   <option value="mensual">Mensual</option>
@@ -332,15 +525,34 @@ export const ExpensesView: React.FC = () => {
               </div>
             </div>
 
+            <div className="text-xs">
+              <label className="block font-bold text-gray-700 mb-1">Método de Pago Previsto</label>
+              <select
+                value={paymentMethod}
+                onChange={e => handlePaymentMethodChange(e.target.value as ExpensePaymentOption)}
+                className="w-full px-2.5 py-2 rounded-xl border border-gray-300 text-xs bg-white focus:outline-none"
+              >
+                <option value="efectivo">Efectivo</option>
+                <option value="sinpe">SINPE Móvil</option>
+                <option value="tarjeta">Tarjeta / Transferencia</option>
+              </select>
+            </div>
+
             <div className="flex items-center gap-2 text-xs">
               <input
                 type="checkbox"
                 id="paidCashCheck"
-                checked={paidFromCash}
+                disabled={paymentMethod !== 'efectivo'}
+                checked={paymentMethod === 'efectivo' && paidFromCash}
                 onChange={e => setPaidFromCash(e.target.checked)}
-                className="w-4 h-4 text-red-600 rounded border-gray-300"
+                className="w-4 h-4 text-red-600 rounded border-gray-300 disabled:opacity-40"
               />
-              <label htmlFor="paidCashCheck" className="font-semibold text-gray-700 cursor-pointer">
+              <label
+                htmlFor="paidCashCheck"
+                className={`font-semibold cursor-pointer ${
+                  paymentMethod !== 'efectivo' ? 'text-gray-400' : 'text-gray-700'
+                }`}
+              >
                 Descontar de la Caja General al pagarse
               </label>
             </div>
@@ -348,16 +560,24 @@ export const ExpensesView: React.FC = () => {
             <div className="flex items-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setIsAddOpen(false)}
-                className="flex-1 py-2.5 rounded-xl border border-gray-300 text-gray-700 font-bold text-xs"
+                onClick={() => {
+                  setIsModalOpen(false);
+                  setEditingExpense(null);
+                }}
+                className="flex-1 py-2.5 rounded-xl border border-gray-300 text-gray-700 font-bold text-xs cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow-md"
+                disabled={isSubmitting}
+                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold text-xs shadow-md cursor-pointer"
               >
-                Guardar Gasto
+                {isSubmitting
+                  ? 'Guardando...'
+                  : editingExpense
+                  ? 'Guardar Cambios'
+                  : 'Guardar Gasto'}
               </button>
             </div>
           </form>

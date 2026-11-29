@@ -18,7 +18,7 @@ export default defineConfig(() => {
           name: 'Pollos Karen Manager',
           short_name: 'PollosKaren',
           description:
-            'Sistema interno de punto de venta, cocina (KDS), inventario y finanzas para Pollos Karen.',
+            'Sistema interno de punto de venta, comandas térmicas, caja, inventario y finanzas para Pollos Karen.',
           theme_color: '#DC2626',
           background_color: '#FFFFFF',
           display: 'standalone',

@@ -39,7 +39,8 @@ export const TablesView: React.FC<TablesViewProps> = ({ onOpenPOSForTable }) => 
     e.preventDefault();
     if (!newTableName.trim()) return;
 
-    const nextNumber = tables.length + 1;
+    const nextNumber =
+      tables.reduce((max, t) => Math.max(max, Number(t.number) || 0), 0) + 1;
     addTable(newTableName.trim(), nextNumber, newTableType, newTableSeats);
     setNewTableName('');
     setIsAddTableOpen(false);

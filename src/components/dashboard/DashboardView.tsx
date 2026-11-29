@@ -1,5 +1,5 @@
-import React, { useState, useMemo } from 'react';
-import { usePOS } from '../../context/POSContext';
+import React, { useState, useMemo, useEffect } from 'react';
+import { usePOS, ReportRangeData } from '../../context/POSContext';
 import { useAuth } from '../../context/AuthContext';
 import { formatCRC, getCostaRicaDateString } from '../../utils/formatters';
 import { buildFinancialReportCSV } from '../../utils/backupManager';
@@ -15,18 +15,159 @@ import {
   BarChart3,
   CheckCircle2,
   FileDown,
+  RefreshCw,
+  Database,
 } from 'lucide-react';
 
 type DateFilterType = 'today' | 'yesterday' | 'week' | 'month' | 'custom';
 
+function shiftDateString(baseYmd: string, deltaDays: number): string {
+  const [y, m, d] = baseYmd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().split('T')[0];
+}
+
 export const DashboardView: React.FC = () => {
-  const { orders, purchases, expenses, recipes, payments } = usePOS();
+  const { orders, purchases, expenses, recipes, payments, fetchReportRangeData } = usePOS();
   const { isAdmin } = useAuth();
 
   const todayStr = getCostaRicaDateString();
   const [filterType, setFilterType] = useState<DateFilterType>('today');
   const [customStartDate, setCustomStartDate] = useState<string>(todayStr);
   const [customEndDate, setCustomEndDate] = useState<string>(todayStr);
+  const [rangeData, setRangeData] = useState<ReportRangeData | null>(null);
+  const [loadingRange, setLoadingRange] = useState<boolean>(false);
+  const [refreshTick, setRefreshTick] = useState<number>(0);
+
+  const { startDate, endDate } = useMemo(() => {
+    if (filterType === 'today') return { startDate: todayStr, endDate: todayStr };
+    if (filterType === 'yesterday') {
+      const yStr = shiftDateString(todayStr, -1);
+      return { startDate: yStr, endDate: yStr };
+    }
+    if (filterType === 'week') {
+      return { startDate: shiftDateString(todayStr, -6), endDate: todayStr };
+    }
+    if (filterType === 'month') {
+      return { startDate: `${todayStr.slice(0, 7)}-01`, endDate: todayStr };
+    }
+    const s = customStartDate || todayStr;
+    const e = customEndDate || todayStr;
+    return s <= e ? { startDate: s, endDate: e } : { startDate: e, endDate: s };
+  }, [filterType, customStartDate, customEndDate, todayStr]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    setLoadingRange(true);
+    fetchReportRangeData(startDate, endDate)
+      .then(data => {
+        if (!cancelled) {
+          setRangeData(data);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRangeData(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingRange(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, startDate, endDate, refreshTick, fetchReportRangeData]);
+
+  // Merge live data with historical Firestore query so today's live sales stay instant while older periods are complete
+  const activeOrders = useMemo(() => {
+    const map = new Map<string, typeof orders[number]>();
+    if (rangeData) {
+      rangeData.orders.forEach(o => map.set(o.id, o));
+    }
+    orders.forEach(o => {
+      const d = o.operationalDate || o.createdAt.split('T')[0];
+      if (d >= startDate && d <= endDate) {
+        map.set(o.id, o);
+      }
+    });
+    return Array.from(map.values());
+  }, [rangeData, orders, startDate, endDate]);
+
+  const activePayments = useMemo(() => {
+    const map = new Map<string, typeof payments[number]>();
+    if (rangeData) {
+      rangeData.payments.forEach(p => map.set(p.id, p));
+    }
+    payments.forEach(p => map.set(p.id, p));
+    return Array.from(map.values());
+  }, [rangeData, payments]);
+
+  const activePurchases = useMemo(() => {
+    const map = new Map<string, typeof purchases[number]>();
+    if (rangeData) {
+      rangeData.purchases.forEach(p => map.set(p.id, p));
+    }
+    purchases.forEach(p => map.set(p.id, p));
+    return Array.from(map.values());
+  }, [rangeData, purchases]);
+
+  const activeExpenses = useMemo(() => {
+    const map = new Map<string, typeof expenses[number]>();
+    if (rangeData) {
+      rangeData.expenses.forEach(e => map.set(e.id, e));
+    }
+    expenses.forEach(e => map.set(e.id, e));
+    return Array.from(map.values());
+  }, [rangeData, expenses]);
+
+  const filteredOrders = useMemo(
+    () =>
+      activeOrders.filter(o => {
+        if ((o.paymentStatus !== 'paid' && o.financialStatus !== 'paid') || o.status === 'cancelled')
+          return false;
+        const d = o.operationalDate || o.createdAt.split('T')[0];
+        return d >= startDate && d <= endDate;
+      }),
+    [activeOrders, startDate, endDate]
+  );
+
+  const filteredPurchases = useMemo(
+    () =>
+      activePurchases.filter(p => {
+        const d = p.date || p.createdAt.split('T')[0];
+        return d >= startDate && d <= endDate;
+      }),
+    [activePurchases, startDate, endDate]
+  );
+
+  const filteredExpenses = useMemo(
+    () =>
+      activeExpenses.filter(e => {
+        const d = (e.lastPaidAt || e.dueDate || e.createdAt).split('T')[0];
+        return d >= startDate && d <= endDate;
+      }),
+    [activeExpenses, startDate, endDate]
+  );
+
+  // Accounts Payable total across all unpaid credit purchases
+  const totalAccountsPayable = useMemo(
+    () =>
+      activePurchases
+        .filter(p => p.paymentMethod === 'credito' && p.creditStatus !== 'paid')
+        .reduce((sum, p) => sum + Math.max(0, p.total - (p.paidAmount || 0)), 0),
+    [activePurchases]
+  );
+
+  const orderIdsSet = useMemo(() => new Set(filteredOrders.map(o => o.id)), [filteredOrders]);
+  const relevantPayments = useMemo(
+    () => activePayments.filter(p => p.status === 'confirmed' && orderIdsSet.has(p.orderId)),
+    [activePayments, orderIdsSet]
+  );
 
   if (!isAdmin) {
     return (
@@ -44,78 +185,10 @@ export const DashboardView: React.FC = () => {
     );
   }
 
-  const { startDate, endDate } = useMemo(() => {
-    const today = new Date();
-    if (filterType === 'today') return { startDate: todayStr, endDate: todayStr };
-    if (filterType === 'yesterday') {
-      const y = new Date(today);
-      y.setDate(y.getDate() - 1);
-      const yStr = y.toISOString().split('T')[0];
-      return { startDate: yStr, endDate: yStr };
-    }
-    if (filterType === 'week') {
-      const w = new Date(today);
-      w.setDate(w.getDate() - 7);
-      return { startDate: w.toISOString().split('T')[0], endDate: todayStr };
-    }
-    if (filterType === 'month') {
-      return { startDate: `${todayStr.slice(0, 7)}-01`, endDate: todayStr };
-    }
-    return {
-      startDate: customStartDate || todayStr,
-      endDate: customEndDate || todayStr,
-    };
-  }, [filterType, customStartDate, customEndDate, todayStr]);
-
-  const filteredOrders = useMemo(
-    () =>
-      orders.filter(o => {
-        if ((o.paymentStatus !== 'paid' && o.financialStatus !== 'paid') || o.status === 'cancelled')
-          return false;
-        const d = o.operationalDate || o.createdAt.split('T')[0];
-        return d >= startDate && d <= endDate;
-      }),
-    [orders, startDate, endDate]
-  );
-
-  const filteredPurchases = useMemo(
-    () =>
-      purchases.filter(p => {
-        const d = p.date || p.createdAt.split('T')[0];
-        return d >= startDate && d <= endDate;
-      }),
-    [purchases, startDate, endDate]
-  );
-
-  const filteredExpenses = useMemo(
-    () =>
-      expenses.filter(e => {
-        const d = (e.lastPaidAt || e.dueDate || e.createdAt).split('T')[0];
-        return d >= startDate && d <= endDate;
-      }),
-    [expenses, startDate, endDate]
-  );
-
-  // Accounts Payable total across all unpaid credit purchases
-  const totalAccountsPayable = useMemo(
-    () =>
-      purchases
-        .filter(p => p.paymentMethod === 'credito' && p.creditStatus !== 'paid')
-        .reduce((sum, p) => sum + Math.max(0, p.total - (p.paidAmount || 0)), 0),
-    [purchases]
-  );
-
   const grossSales = filteredOrders.reduce((sum, o) => sum + o.total, 0);
   const tableServiceTotal = filteredOrders.reduce((sum, o) => sum + (o.serviceCharge || 0), 0);
   const deliveryFeesTotal = filteredOrders.reduce((sum, o) => sum + (o.deliveryFee || 0), 0);
   const netSales = grossSales - tableServiceTotal - deliveryFeesTotal;
-
-  // Accurate payment method split (uses persistent payments when available)
-  const orderIdsSet = useMemo(() => new Set(filteredOrders.map(o => o.id)), [filteredOrders]);
-  const relevantPayments = useMemo(
-    () => payments.filter(p => p.status === 'confirmed' && orderIdsSet.has(p.orderId)),
-    [payments, orderIdsSet]
-  );
 
   let cashSales = 0;
   let sinpeSales = 0;
@@ -213,11 +286,25 @@ export const DashboardView: React.FC = () => {
         {/* Header & Date Controls */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-5 rounded-3xl shadow-xs border border-gray-200">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold text-red-600 uppercase tracking-wider bg-red-50 px-2 py-0.5 rounded-md">
                 Contabilidad Interna
               </span>
               <span className="text-xs text-gray-500 font-medium">Pollos Karen — La Uruca</span>
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                  rangeData?.source === 'firestore'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                <Database className="w-3 h-3" />
+                {loadingRange
+                  ? 'Consultando Firestore...'
+                  : rangeData?.source === 'firestore'
+                  ? 'Firestore histórico completo'
+                  : 'Caché en vivo'}
+              </span>
             </div>
             <h1 className="text-2xl font-black text-gray-900 mt-1">
               Dashboard Financiero y Rentabilidad
@@ -239,6 +326,7 @@ export const DashboardView: React.FC = () => {
               ].map(f => (
                 <button
                   key={f.id}
+                  type="button"
                   onClick={() => setFilterType(f.id as DateFilterType)}
                   className={`px-3 py-1.5 rounded-xl font-bold transition cursor-pointer ${
                     filterType === f.id
@@ -268,6 +356,17 @@ export const DashboardView: React.FC = () => {
                 />
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setRefreshTick(t => t + 1)}
+              disabled={loadingRange}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-gray-100 hover:bg-gray-200 disabled:opacity-50 text-gray-700 text-xs font-bold cursor-pointer"
+              title="Recargar datos del rango desde Firestore"
+            >
+              <RefreshCw className={`w-4 h-4 ${loadingRange ? 'animate-spin' : ''}`} />
+              <span>Actualizar</span>
+            </button>
 
             <button
               type="button"

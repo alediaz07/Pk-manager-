@@ -39,6 +39,8 @@ import {
   ArrowRightLeft,
   Receipt,
   PackageCheck,
+  Percent,
+  Scissors,
 } from 'lucide-react';
 
 export const POSView: React.FC = () => {
@@ -59,9 +61,11 @@ export const POSView: React.FC = () => {
     removeOrderItem,
     setOrderObservations,
     setOrderDeliveryDetails,
+    setOrderDiscount,
     saveActiveOrder,
     markOrderDelivered,
     transferTableOrder,
+    splitOrderItems,
     cancelOrder,
     printOrderTicket,
     activeTicketToPrint,
@@ -76,6 +80,12 @@ export const POSView: React.FC = () => {
   const [isActiveOrdersOpen, setIsActiveOrdersOpen] = useState<boolean>(false);
   const [isTransferModalOpen, setIsTransferModalOpen] = useState<boolean>(false);
   const [transferTargetTableId, setTransferTargetTableId] = useState<string>('');
+  const [isDiscountModalOpen, setIsDiscountModalOpen] = useState<boolean>(false);
+  const [discountAmountInput, setDiscountAmountInput] = useState<number>(0);
+  const [discountReasonInput, setDiscountReasonInput] = useState<string>('');
+  const [isSplitModalOpen, setIsSplitModalOpen] = useState<boolean>(false);
+  const [splitSelections, setSplitSelections] = useState<Record<string, number>>({});
+  const [isSplittingOrder, setIsSplittingOrder] = useState<boolean>(false);
   const [orderToPay, setOrderToPay] = useState<RestaurantOrder | null>(null);
   const [isCancelConfirmOpen, setIsCancelConfirmOpen] = useState<boolean>(false);
   const [cancelReasonInput, setCancelReasonInput] = useState<string>('');
@@ -107,6 +117,90 @@ export const POSView: React.FC = () => {
   const currentRemainingDue = currentOrder
     ? Math.max(0, Math.round(currentOrder.total - currentPaidAmount))
     : 0;
+  const isCurrentOrderPersisted = Boolean(
+    currentOrder && orders.some(o => o.id === currentOrder.id)
+  );
+  const currentTotalItemQty = currentOrder
+    ? currentOrder.items.reduce((acc, it) => acc + it.quantity, 0)
+    : 0;
+  const canSplitCurrentOrder =
+    Boolean(currentOrder) &&
+    isCurrentOrderPersisted &&
+    !isCurrentOrderReadOnly &&
+    currentPaidAmount === 0 &&
+    currentTotalItemQty >= 2;
+
+  const handleOpenDiscountModal = () => {
+    if (!currentOrder || isCurrentOrderReadOnly) return;
+    setDiscountAmountInput(Number(currentOrder.discount || 0));
+    setDiscountReasonInput(currentOrder.discountReason || '');
+    setIsDiscountModalOpen(true);
+  };
+
+  const handleApplyDiscount = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentOrder || isCurrentOrderReadOnly) return;
+    const maxDiscount = Math.max(0, currentOrder.subtotal);
+    const cleanDiscount = Math.min(maxDiscount, Math.max(0, Math.round(Number(discountAmountInput) || 0)));
+    setOrderDiscount(cleanDiscount, discountReasonInput.trim() || undefined);
+    setIsDiscountModalOpen(false);
+    setSaveFeedback({
+      type: 'success',
+      message:
+        cleanDiscount > 0
+          ? `Descuento de ${formatCRC(cleanDiscount)} aplicado. Guarde la comanda o cobre para persistirlo.`
+          : 'Descuento removido de la comanda.',
+    });
+  };
+
+  const handleOpenSplitModal = () => {
+    if (!currentOrder || !canSplitCurrentOrder) return;
+    const init: Record<string, number> = {};
+    currentOrder.items.forEach(it => {
+      init[it.id] = 0;
+    });
+    setSplitSelections(init);
+    setIsSplitModalOpen(true);
+  };
+
+  const handleConfirmSplitOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentOrder) return;
+    const selections = Object.entries(splitSelections)
+      .filter(([, qty]) => qty > 0)
+      .map(([lineItemId, quantity]) => ({ lineItemId, quantity }));
+    if (selections.length === 0) {
+      setSaveFeedback({
+        type: 'error',
+        message: 'Seleccione al menos un platillo para mover a la cuenta dividida.',
+      });
+      return;
+    }
+    setIsSplittingOrder(true);
+    try {
+      const res = await splitOrderItems(currentOrder.id, selections);
+      if (!res.success || !res.newOrder) {
+        setSaveFeedback({
+          type: 'error',
+          message: res.error || 'No se pudo dividir la cuenta.',
+        });
+        return;
+      }
+      setIsSplitModalOpen(false);
+      openOrderInPOS(res.newOrder);
+      setSaveFeedback({
+        type: 'success',
+        message: `Cuenta dividida: se creó ${res.newOrder.orderNumber}. Puede cobrarla o ver ambas en Comandas Activas.`,
+      });
+    } catch (err: any) {
+      setSaveFeedback({
+        type: 'error',
+        message: err?.message || 'Error al dividir la cuenta.',
+      });
+    } finally {
+      setIsSplittingOrder(false);
+    }
+  };
 
   const handleSelectService = (type: ServiceType) => {
     setSaveFeedback(null);
@@ -737,6 +831,15 @@ export const POSView: React.FC = () => {
               </div>
             )}
 
+            {(currentOrder?.discount || 0) > 0 && (
+              <div className="flex justify-between text-emerald-700 font-bold">
+                <span>
+                  Descuento{currentOrder?.discountReason ? ` (${currentOrder.discountReason})` : ''}:
+                </span>
+                <span>-{formatCRC(currentOrder?.discount || 0)}</span>
+              </div>
+            )}
+
             <div className="flex justify-between text-base font-black text-gray-950 pt-1 border-t border-gray-200">
               <span>TOTAL:</span>
               <span className="text-red-600">{formatCRC(currentOrder?.total || 0)}</span>
@@ -823,6 +926,35 @@ export const POSView: React.FC = () => {
                   Entregada
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Discount & Split Bill Controls */}
+          {currentOrder && currentOrder.items.length > 0 && !isCurrentOrderReadOnly && (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handleOpenDiscountModal}
+                className="py-1.5 px-2 bg-white hover:bg-emerald-50 text-emerald-700 font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 border border-emerald-200 transition cursor-pointer"
+              >
+                <Percent className="w-3.5 h-3.5" />
+                <span>{(currentOrder.discount || 0) > 0 ? 'Editar descuento' : 'Descuento'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canSplitCurrentOrder}
+                onClick={handleOpenSplitModal}
+                title={
+                  canSplitCurrentOrder
+                    ? 'Separar platillos en una cuenta adicional'
+                    : 'Guarde una comanda con al menos 2 productos sin pagos para dividir'
+                }
+                className="py-1.5 px-2 bg-white hover:bg-amber-50 text-amber-800 font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 border border-amber-200 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Scissors className="w-3.5 h-3.5" />
+                <span>Dividir cuenta</span>
+              </button>
             </div>
           )}
 
@@ -1080,6 +1212,156 @@ export const POSView: React.FC = () => {
                 className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-md transition"
               >
                 Confirmar Anulación
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Discount Modal */}
+      {isDiscountModalOpen && currentOrder && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleApplyDiscount}
+            className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4 text-xs"
+          >
+            <div className="flex items-center gap-2 text-emerald-700">
+              <Percent className="w-5 h-5" />
+              <h3 className="font-black text-lg text-gray-900">Descuento en Comanda</h3>
+            </div>
+            <p className="text-gray-500">
+              Subtotal actual: <strong>{formatCRC(currentOrder.subtotal)}</strong>. Ingrese el monto en colones (₡0 para quitar).
+            </p>
+            <div>
+              <label className="block font-bold text-gray-700 mb-1">Monto de descuento (₡ CRC)</label>
+              <input
+                type="number"
+                min={0}
+                max={currentOrder.subtotal}
+                step={50}
+                required
+                value={discountAmountInput}
+                onChange={e => setDiscountAmountInput(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-xl border border-gray-300 font-bold text-sm"
+              />
+            </div>
+            <div className="flex gap-1.5 flex-wrap">
+              {[5, 10, 15, 20].map(pct => (
+                <button
+                  key={pct}
+                  type="button"
+                  onClick={() =>
+                    setDiscountAmountInput(Math.round((currentOrder.subtotal * pct) / 100))
+                  }
+                  className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-bold border border-emerald-200 cursor-pointer"
+                >
+                  {pct}% ({formatCRC(Math.round((currentOrder.subtotal * pct) / 100))})
+                </button>
+              ))}
+            </div>
+            <div>
+              <label className="block font-bold text-gray-700 mb-1">Motivo / Referencia</label>
+              <input
+                type="text"
+                value={discountReasonInput}
+                onChange={e => setDiscountReasonInput(e.target.value)}
+                placeholder="Ej. Cortesía, cliente frecuente, convenio..."
+                className="w-full px-3 py-2 rounded-xl border border-gray-300 text-xs"
+              />
+            </div>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsDiscountModalOpen(false)}
+                className="flex-1 py-2.5 rounded-xl border border-gray-200 font-bold text-gray-700 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+              >
+                Aplicar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Split Bill Modal */}
+      {isSplitModalOpen && currentOrder && (
+        <div className="fixed inset-0 z-60 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleConfirmSplitOrder}
+            className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs"
+          >
+            <div className="flex items-center gap-2 text-amber-700">
+              <Scissors className="w-5 h-5" />
+              <h3 className="font-black text-lg text-gray-900">
+                Dividir Cuenta {currentOrder.orderNumber}
+              </h3>
+            </div>
+            <p className="text-gray-500">
+              Seleccione las cantidades que pasarán a la nueva cuenta <strong>{currentOrder.orderNumber}-B</strong>. Deben quedar platillos en ambas cuentas.
+            </p>
+            <div className="max-h-64 overflow-y-auto divide-y divide-gray-100 border border-gray-200 rounded-2xl">
+              {currentOrder.items.map(item => {
+                const selectedQty = splitSelections[item.id] || 0;
+                return (
+                  <div key={item.id} className="p-3 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-gray-900 truncate">{item.name}</div>
+                      <div className="text-[11px] text-gray-500">
+                        Total en orden: {item.quantity} • {formatCRC(item.price)} c/u
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSplitSelections(prev => ({
+                            ...prev,
+                            [item.id]: Math.max(0, (prev[item.id] || 0) - 1),
+                          }))
+                        }
+                        className="w-7 h-7 rounded-lg bg-gray-100 hover:bg-gray-200 font-black flex items-center justify-center cursor-pointer"
+                      >
+                        -
+                      </button>
+                      <span className="w-6 text-center font-black text-amber-700">
+                        {selectedQty}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSplitSelections(prev => ({
+                            ...prev,
+                            [item.id]: Math.min(item.quantity, (prev[item.id] || 0) + 1),
+                          }))
+                        }
+                        className="w-7 h-7 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-black flex items-center justify-center cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsSplitModalOpen(false)}
+                className="flex-1 py-2.5 rounded-xl border border-gray-200 font-bold text-gray-700 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isSplittingOrder}
+                className="flex-1 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                {isSplittingOrder ? 'Dividiendo...' : 'Crear cuenta dividida'}
               </button>
             </div>
           </form>
