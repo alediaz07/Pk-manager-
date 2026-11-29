@@ -2189,9 +2189,10 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const nowIso = new Date().toISOString();
+    const { publicTrackingCode: _legacyTracking, ...sourceWithoutLegacy } = source;
     const updatedSource = recalculateDraft({ ...source, items: remainingItems, updatedAt: nowIso });
     const newSplitOrder = recalculateDraft({
-      ...source,
+      ...sourceWithoutLegacy,
       id: `ord_sp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       orderNumber: `${source.orderNumber}-B`,
       items: splitItems,

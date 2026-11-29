@@ -185,7 +185,7 @@ service cloud.firestore {
             (!('operationalStatus' in incoming()) || incoming().operationalStatus != 'cancelled') &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'orderNumber', 'tableId', 'tableName', 'items', 'observations',
-              'subtotal', 'serviceCharge', 'deliveryFee', 'discount', 'total',
+              'subtotal', 'serviceCharge', 'deliveryFee', 'discount', 'discountReason', 'total',
               'status', 'operationalStatus', 'financialStatus',
               'paymentStatus', 'paymentMethod', 'paidAmount', 'paidAt',
               'authorizedAt', 'startedAt', 'readyAt', 'deliveredAt',
@@ -193,7 +193,8 @@ service cloud.firestore {
               'inventoryDeducted', 'inventoryDeductedAt', 'splitFromOrderId'
             ]) &&
             incoming().total is number && incoming().total >= 0 &&
-            (!('observations' in incoming()) || (incoming().observations is string && incoming().observations.size() <= 1000))
+            (!('observations' in incoming()) || (incoming().observations is string && incoming().observations.size() <= 1000)) &&
+            (!('discountReason' in incoming()) || (incoming().discountReason is string && incoming().discountReason.size() <= 240))
           )
         )
       );

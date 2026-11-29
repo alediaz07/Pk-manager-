@@ -153,7 +153,9 @@ function getGenAIClient(): GoogleGenAI {
 // --------------------------------------------------------------------------
 // FIREBASE AUTH VERIFICATION (NO CACHED PERSONAL TOKENS)
 // --------------------------------------------------------------------------
-async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email?: string }> {
+async function verifyFirebaseIdToken(
+  token: string
+): Promise<{ uid: string; email?: string; emailVerified: boolean }> {
   const apiKey = firebaseConfig.apiKey || process.env.VITE_FIREBASE_API_KEY;
   if (!apiKey) {
     throw new Error('AUTH_CONFIG_MISSING');
@@ -181,11 +183,17 @@ async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; emai
   return {
     uid: user.localId,
     email: user.email,
+    emailVerified: user.emailVerified === true,
   };
 }
 
-async function checkIsAdmin(uid: string, email?: string, idToken?: string): Promise<boolean> {
-  if (email && email.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()) {
+async function checkIsAdmin(
+  uid: string,
+  email?: string,
+  idToken?: string,
+  emailVerified: boolean = false
+): Promise<boolean> {
+  if (emailVerified && email && email.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()) {
     return true;
   }
 
@@ -231,7 +239,12 @@ async function requireAdminAuth(
   const token = authHeader.slice(7).trim();
   try {
     const verified = await verifyFirebaseIdToken(token);
-    const isAdmin = await checkIsAdmin(verified.uid, verified.email, token);
+    const isAdmin = await checkIsAdmin(
+      verified.uid,
+      verified.email,
+      token,
+      verified.emailVerified
+    );
     if (!isAdmin) {
       res.status(403).json({
         success: false,
@@ -602,7 +615,7 @@ function requireAIAuth(req: AuthenticatedRequest, res: Response, next: NextFunct
     const token = authHeader.slice(7).trim();
     verifyFirebaseIdToken(token)
       .then(verified =>
-        checkIsAdmin(verified.uid, verified.email, token).then(isAdmin => ({
+        checkIsAdmin(verified.uid, verified.email, token, verified.emailVerified).then(isAdmin => ({
           verified,
           isAdmin,
         }))
