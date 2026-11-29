@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { RestaurantOrder, PaymentRecord } from '../../types';
 import { formatCRC } from '../../utils/formatters';
 import { usePOS, PaymentEntryInput } from '../../context/POSContext';
@@ -13,16 +13,59 @@ import {
   Printer,
   Layers,
   Lock,
+  RefreshCw,
+  Clock,
 } from 'lucide-react';
 
 interface PaymentModalProps {
   order: RestaurantOrder;
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (confirmedOrder?: RestaurantOrder) => void;
 }
 
 type ModalPayMode = 'efectivo' | 'sinpe' | 'tarjeta' | 'mixto';
+
+interface PendingPaymentAttempt {
+  attemptKey: string;
+  expectedPaymentIds: string[];
+  entries: PaymentEntryInput[];
+  mode: ModalPayMode;
+  cashReceived: number;
+  message: string;
+  notFoundOnServer?: boolean;
+}
+
+const createAttemptKey = (orderId: string): string =>
+  `pay_${orderId}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+const getPendingStorageKey = (orderId: string): string => `pk_pending_payment_${orderId}`;
+
+const loadPendingAttempt = (orderId: string): PendingPaymentAttempt | null => {
+  try {
+    const raw = sessionStorage.getItem(getPendingStorageKey(orderId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingPaymentAttempt;
+    if (parsed && typeof parsed.attemptKey === 'string' && Array.isArray(parsed.entries)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+const savePendingAttempt = (orderId: string, attempt: PendingPaymentAttempt | null): void => {
+  try {
+    if (!attempt) {
+      sessionStorage.removeItem(getPendingStorageKey(orderId));
+    } else {
+      sessionStorage.setItem(getPendingStorageKey(orderId), JSON.stringify(attempt));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+};
 
 export const PaymentModal: React.FC<PaymentModalProps> = ({
   order,
@@ -32,6 +75,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
 }) => {
   const {
     recordOrderPayment,
+    verifyPaymentAttempt,
     hasOpenCashRegister,
     restaurantConfig,
     printOrderTicket,
@@ -50,12 +94,35 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const [mixSinpe, setMixSinpe] = useState<number>(remainingDue - Math.floor(remainingDue / 2));
   const [mixCard, setMixCard] = useState<number>(0);
 
+  const [attemptKey, setAttemptKey] = useState<string>(() => createAttemptKey(order.id));
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isVerifying, setIsVerifying] = useState(false);
+  const [pendingVerification, setPendingVerification] = useState<PendingPaymentAttempt | null>(
+    () => loadPendingAttempt(order.id)
+  );
   const [paymentResult, setPaymentResult] = useState<{
     change?: number;
     payments?: PaymentRecord[];
+    confirmedOrder?: RestaurantOrder;
+    isFullyPaid?: boolean;
   } | null>(null);
   const [paymentError, setPaymentError] = useState<string | null>(null);
+
+  const inFlightRef = useRef<boolean>(false);
+
+  // Synchronize amounts & restore any pending verification attempt when order changes
+  useEffect(() => {
+    const storedPending = loadPendingAttempt(order.id);
+    setPendingVerification(storedPending);
+    setAttemptKey(storedPending?.attemptKey || createAttemptKey(order.id));
+    setPaymentError(null);
+    if (!storedPending) {
+      setCashReceived(remainingDue);
+      setMixCash(Math.floor(remainingDue / 2));
+      setMixSinpe(remainingDue - Math.floor(remainingDue / 2));
+      setMixCard(0);
+    }
+  }, [order.id, remainingDue]);
 
   if (!isOpen) return null;
 
@@ -66,20 +133,19 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
   const changeDue = Math.max(0, cashReceived - remainingDue);
   const hasInsufficientCash = mode === 'efectivo' && cashReceived < remainingDue;
   const mixedTotal = (Number(mixCash) || 0) + (Number(mixSinpe) || 0) + (Number(mixCard) || 0);
+  const hasInvalidMixed =
+    mode === 'mixto' &&
+    (mixCash < 0 || mixSinpe < 0 || mixCard < 0 || mixedTotal <= 0 || mixedTotal > remainingDue);
 
-  const handleExecutePayment = async () => {
-    if (!hasOpenCashRegister) {
-      setPaymentError('La caja está cerrada. Abra un turno de caja en el módulo Caja General antes de cobrar.');
-      return;
+  const buildPaymentEntries = (): { entries?: PaymentEntryInput[]; error?: string } => {
+    if (remainingDue <= 0) {
+      return { error: 'Esta orden ya no tiene saldo pendiente por cobrar.' };
     }
-
-    setPaymentError(null);
     const entries: PaymentEntryInput[] = [];
 
     if (mode === 'efectivo') {
-      if (cashReceived < remainingDue) {
-        setPaymentError('El efectivo recibido es menor al saldo pendiente.');
-        return;
+      if (!Number.isFinite(cashReceived) || cashReceived < remainingDue) {
+        return { error: 'El efectivo recibido es menor al saldo pendiente.' };
       }
       entries.push({
         method: 'efectivo',
@@ -99,11 +165,13 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
         cardAuthCode: cardAuth.trim() || undefined,
       });
     } else {
+      if (mixCash < 0 || mixSinpe < 0 || mixCard < 0) {
+        return { error: 'Los montos del pago mixto no pueden ser negativos.' };
+      }
       if (mixedTotal <= 0 || mixedTotal > remainingDue) {
-        setPaymentError(
-          `La suma del pago mixto/parcial debe ser mayor a ₡0 y no superar ${formatCRC(remainingDue)}.`
-        );
-        return;
+        return {
+          error: `La suma del pago mixto/parcial debe ser mayor a ₡0 y no superar ${formatCRC(remainingDue)}.`,
+        };
       }
       if (mixCash > 0) entries.push({ method: 'efectivo', amount: mixCash, receivedCash: mixCash });
       if (mixSinpe > 0) {
@@ -122,35 +190,152 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
       }
     }
 
-    setIsProcessing(true);
-    const res = await recordOrderPayment(order.id, entries);
-    setIsProcessing(false);
+    return { entries };
+  };
 
-    if (res.success) {
-      setPaymentResult({ change: res.change, payments: res.payments });
-    } else {
-      setPaymentError(res.error || 'No se pudo procesar el cobro.');
+  const executeAttempt = async (
+    entries: PaymentEntryInput[],
+    activeKey: string,
+    activeMode: ModalPayMode,
+    activeCashReceived: number
+  ) => {
+    if (inFlightRef.current || isProcessing) return;
+    if (!hasOpenCashRegister) {
+      setPaymentError('La caja está cerrada. Abra un turno de caja en el módulo Caja General antes de cobrar.');
+      return;
+    }
+
+    inFlightRef.current = true;
+    setIsProcessing(true);
+    setPaymentError(null);
+
+    try {
+      const res = await recordOrderPayment(order.id, entries, { attemptKey: activeKey });
+
+      if (res.status === 'confirmed' && res.success) {
+        savePendingAttempt(order.id, null);
+        setPendingVerification(null);
+        setPaymentResult({
+          change: res.change,
+          payments: res.payments,
+          confirmedOrder: res.order || order,
+          isFullyPaid: res.isFullyPaid,
+        });
+      } else if (res.status === 'pending_verification') {
+        const pending: PendingPaymentAttempt = {
+          attemptKey: res.attemptKey || activeKey,
+          expectedPaymentIds: res.expectedPaymentIds || [],
+          entries,
+          mode: activeMode,
+          cashReceived: activeCashReceived,
+          message:
+            res.error ||
+            'Se perdió la conexión durante el cobro. Verifique el estado en el servidor antes de intentar nuevamente.',
+          notFoundOnServer: false,
+        };
+        savePendingAttempt(order.id, pending);
+        setPendingVerification(pending);
+      } else {
+        setPaymentError(res.error || 'No se pudo procesar el cobro.');
+      }
+    } finally {
+      inFlightRef.current = false;
+      setIsProcessing(false);
     }
   };
 
+  const handleExecutePayment = async () => {
+    if (pendingVerification) {
+      setPaymentError('Existe un intento de cobro pendiente de verificación. Verifíquelo primero.');
+      return;
+    }
+    const built = buildPaymentEntries();
+    if (built.error || !built.entries) {
+      setPaymentError(built.error || 'Datos de pago inválidos.');
+      return;
+    }
+    await executeAttempt(built.entries, attemptKey, mode, cashReceived);
+  };
+
+  const handleVerifyPendingPayment = async () => {
+    if (!pendingVerification || isVerifying) return;
+    setIsVerifying(true);
+    setPaymentError(null);
+
+    try {
+      const ver = await verifyPaymentAttempt(order.id, pendingVerification.expectedPaymentIds);
+
+      if (ver.outcome === 'confirmed' || ver.outcome === 'already_paid') {
+        savePendingAttempt(order.id, null);
+        setPendingVerification(null);
+        const confirmedChange =
+          pendingVerification.mode === 'efectivo'
+            ? Math.max(
+                0,
+                pendingVerification.cashReceived -
+                  (ver.payments || []).reduce((acc, p) => acc + p.amount, 0)
+              )
+            : 0;
+        setPaymentResult({
+          change: confirmedChange,
+          payments: ver.payments || [],
+          confirmedOrder: ver.order || order,
+          isFullyPaid: ver.order?.financialStatus === 'paid' || ver.order?.paymentStatus === 'paid',
+        });
+      } else if (ver.outcome === 'not_found') {
+        const updated: PendingPaymentAttempt = {
+          ...pendingVerification,
+          notFoundOnServer: true,
+          message: ver.message,
+        };
+        savePendingAttempt(order.id, updated);
+        setPendingVerification(updated);
+      } else {
+        setPaymentError(ver.message);
+      }
+    } finally {
+      setIsVerifying(false);
+    }
+  };
+
+  const handleRetrySameAttempt = async () => {
+    if (!pendingVerification || !pendingVerification.notFoundOnServer) return;
+    await executeAttempt(
+      pendingVerification.entries,
+      pendingVerification.attemptKey,
+      pendingVerification.mode,
+      pendingVerification.cashReceived
+    );
+  };
+
+  const handleDiscardUnappliedAttempt = () => {
+    if (!pendingVerification?.notFoundOnServer) return;
+    savePendingAttempt(order.id, null);
+    setPendingVerification(null);
+    setAttemptKey(createAttemptKey(order.id));
+    setPaymentError(null);
+  };
+
+  const finalConfirmedOrder = paymentResult?.confirmedOrder || order;
+
   const handlePrintInternalReceipt = () => {
-    printInternalSalesReceipt(order, paymentResult?.payments || [], {
+    printInternalSalesReceipt(finalConfirmedOrder, paymentResult?.payments || [], {
       paperWidth: restaurantConfig.printerWidth,
       amountTendered: mode === 'efectivo' ? cashReceived : undefined,
       changeAmount: paymentResult?.change,
     });
-    onSuccess();
+    onSuccess(finalConfirmedOrder);
     onClose();
   };
 
   const handlePrintKitchenAndClose = () => {
-    printOrderTicket(order);
-    onSuccess();
+    printOrderTicket(finalConfirmedOrder);
+    onSuccess(finalConfirmedOrder);
     onClose();
   };
 
   const handleFinishWithoutPrint = () => {
-    onSuccess();
+    onSuccess(finalConfirmedOrder);
     onClose();
   };
 
@@ -164,7 +349,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               Cobro en Caja General
             </span>
             <h2 className="text-xl font-black text-gray-900 mt-0.5">
-              Orden {order.orderNumber}
+              Orden {finalConfirmedOrder.orderNumber}
             </h2>
             <div className="text-xs text-gray-500">
               {order.serviceType === 'mesa'
@@ -183,7 +368,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
           )}
         </div>
 
-        {!hasOpenCashRegister && !paymentResult ? (
+        {!hasOpenCashRegister && !paymentResult && !pendingVerification ? (
           <div className="py-8 text-center space-y-4">
             <div className="w-14 h-14 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center mx-auto">
               <Lock className="w-7 h-7" />
@@ -202,16 +387,79 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
               Entendido
             </button>
           </div>
+        ) : pendingVerification ? (
+          /* Pending Verification State — NEVER show confirmed until server verifies */
+          <div className="py-6 text-center space-y-4">
+            <div className="w-16 h-16 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto shadow-sm">
+              <Clock className="w-9 h-9" />
+            </div>
+            <div>
+              <h3 className="text-xl font-black text-gray-900">Cobro Pendiente de Verificación</h3>
+              <p className="text-xs text-gray-600 mt-1.5 leading-relaxed">
+                {pendingVerification.message}
+              </p>
+            </div>
+
+            {paymentError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs font-bold text-left">
+                {paymentError}
+              </div>
+            )}
+
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-left text-[11px] text-amber-900 space-y-1">
+              <div className="font-bold">Protección contra doble cobro activa</div>
+              <div>
+                No se permite registrar un nuevo cobro hasta confirmar con Firestore si este intento fue aplicado.
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={isVerifying || isProcessing}
+                onClick={handleVerifyPendingPayment}
+                className="w-full py-3 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md transition disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw className={`w-4 h-4 ${isVerifying ? 'animate-spin' : ''}`} />
+                <span>{isVerifying ? 'Verificando en servidor...' : 'Verificar estado en servidor'}</span>
+              </button>
+
+              {pendingVerification.notFoundOnServer && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={handleRetrySameAttempt}
+                    className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition disabled:opacity-60 cursor-pointer"
+                  >
+                    {isProcessing
+                      ? 'Reintentando...'
+                      : 'Reintentar cobro (misma clave idempotente)'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={handleDiscardUnappliedAttempt}
+                    className="w-full py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold rounded-xl text-xs cursor-pointer"
+                  >
+                    Volver y editar monto / método
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
         ) : paymentResult ? (
-          /* Payment Success State */
+          /* Payment Confirmed by Firestore State */
           <div className="py-6 text-center space-y-4">
             <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto shadow-sm">
               <CheckCircle2 className="w-10 h-10" />
             </div>
             <div>
-              <h3 className="text-2xl font-black text-gray-900">¡Pago Registrado!</h3>
+              <h3 className="text-2xl font-black text-gray-900">
+                {paymentResult.isFullyPaid === false ? '¡Abono Confirmado!' : '¡Pago Confirmado!'}
+              </h3>
               <p className="text-xs text-gray-500 mt-1">
-                El movimiento quedó guardado en Caja General. La orden mantiene su estado operativo de cocina/entrega de forma independiente.
+                Confirmado por el servidor en Caja General. La orden mantiene su estado operativo de entrega de forma independiente.
               </p>
             </div>
 
@@ -434,10 +682,10 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
             <div className="pt-2">
               <button
                 type="button"
-                disabled={isProcessing || hasInsufficientCash}
+                disabled={isProcessing || hasInsufficientCash || hasInvalidMixed || remainingDue <= 0}
                 onClick={handleExecutePayment}
                 className={`w-full py-3.5 rounded-xl text-sm font-black text-white shadow-lg transition flex items-center justify-center gap-2 cursor-pointer ${
-                  hasInsufficientCash
+                  hasInsufficientCash || hasInvalidMixed || remainingDue <= 0
                     ? 'bg-gray-300 cursor-not-allowed opacity-75'
                     : 'bg-emerald-600 hover:bg-emerald-700'
                 }`}
@@ -445,7 +693,7 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
                 <CheckCircle2 className="w-5 h-5" />
                 <span>
                   {isProcessing
-                    ? 'Procesando...'
+                    ? 'Confirmando en servidor...'
                     : `Confirmar Cobro (${formatCRC(mode === 'mixto' ? mixedTotal : remainingDue)})`}
                 </span>
               </button>

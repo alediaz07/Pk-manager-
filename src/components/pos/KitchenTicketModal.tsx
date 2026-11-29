@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { KitchenTicket } from '../../types';
 import { usePOS } from '../../context/POSContext';
 import { formatDateTime } from '../../utils/formatters';
@@ -12,12 +12,18 @@ interface KitchenTicketModalProps {
 
 export const KitchenTicketModal: React.FC<KitchenTicketModalProps> = ({ ticket, onClose }) => {
   const { restaurantConfig } = usePOS();
+  const [printStatusNote, setPrintStatusNote] = useState<string | null>(null);
   if (!ticket) return null;
 
   const width = ticket.paperWidth || restaurantConfig.printerWidth || '80mm';
 
   const handlePrint = () => {
-    printKitchenTicket(ticket, width);
+    const requested = printKitchenTicket(ticket, width);
+    setPrintStatusNote(
+      requested
+        ? 'Solicitud de impresión enviada al navegador. Verifique la salida física en la impresora térmica.'
+        : 'No se pudo abrir el diálogo de impresión del navegador.'
+    );
   };
 
   return (
@@ -113,11 +119,17 @@ export const KitchenTicketModal: React.FC<KitchenTicketModalProps> = ({ ticket, 
                   <span>REIMPRESIÓN #{ticket.reprintCount} (COPIA)</span>
                 </div>
               ) : (
-                'TICKET DE PRODUCCIÓN - 80MM'
+                `COMANDA DE COCINA — ${width.toUpperCase()}`
               )}
             </div>
           </div>
         </div>
+
+        {printStatusNote && (
+          <div className="mb-2 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-[11px] font-semibold text-blue-800">
+            {printStatusNote}
+          </div>
+        )}
 
         {/* Actions */}
         <div className="flex items-center gap-2 pt-2">
@@ -132,7 +144,7 @@ export const KitchenTicketModal: React.FC<KitchenTicketModalProps> = ({ ticket, 
             className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black shadow-md flex items-center justify-center gap-1.5 transition"
           >
             <Printer className="w-4 h-4" />
-            <span>Imprimir Ticket</span>
+            <span>Imprimir comanda</span>
           </button>
         </div>
       </div>

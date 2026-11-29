@@ -14,12 +14,11 @@ import { ExpensesView } from './components/expenses/ExpensesView';
 import { RecipesView } from './components/recipes/RecipesView';
 import { DashboardView } from './components/dashboard/DashboardView';
 import { AuditView } from './components/audit/AuditView';
-import { KitchenDisplayView } from './components/kitchen/KitchenDisplayView';
 import { RestaurantConfigView } from './components/config/RestaurantConfigView';
 import { Loader2 } from 'lucide-react';
 
 function AppContent() {
-  const { currentUser, isCocina, loading } = useAuth();
+  const { currentUser, loading } = useAuth();
   const [activeTab, setActiveTab] = useState<NavTab>('pos');
 
   if (loading) {
@@ -41,16 +40,6 @@ function AppContent() {
     return <LoginView />;
   }
 
-  // Strict KDS isolation for Cocina role: zero access to POS, prices, cash, or admin views
-  if (isCocina) {
-    return (
-      <>
-        <KitchenDisplayView />
-        <PWAUpdatePrompt />
-      </>
-    );
-  }
-
   return (
     <div className="min-h-screen flex flex-col bg-gray-100 font-sans antialiased text-gray-900 select-none">
       <Header />
@@ -61,7 +50,6 @@ function AppContent() {
           {activeTab === 'tables' && (
             <TablesView onOpenPOSForTable={() => setActiveTab('pos')} />
           )}
-          {activeTab === 'kitchen' && <KitchenDisplayView />}
           {activeTab === 'cash' && <CashRegisterView />}
           {activeTab === 'inventory' && <InventoryView />}
           {activeTab === 'purchases' && <PurchasesView />}

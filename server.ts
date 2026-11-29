@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import http from 'http';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 
@@ -42,6 +43,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+  const isProd = process.env.NODE_ENV === 'production';
   res.setHeader(
     'Content-Security-Policy',
     [
@@ -50,7 +52,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob: https://*.googleusercontent.com",
-      "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com",
+      isProd
+        ? "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com"
+        : "connect-src 'self' ws: wss: https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com wss://*.firebaseio.com",
       "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com",
       "frame-ancestors 'self' https://*.google.com https://aistudio.google.com https://*.googleusercontent.com",
     ].join('; ')
@@ -58,7 +62,6 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
   const origin = req.headers.origin;
   if (origin) {
-    const isProd = process.env.NODE_ENV === 'production';
     const isLocalOrigin =
       origin.startsWith('http://localhost:') ||
       origin.startsWith('http://127.0.0.1:') ||
@@ -949,11 +952,38 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 
 // Mount Vite or serve static files when run directly
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: {
+          server: httpServer,
+        },
+      },
       appType: 'spa',
+    });
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      if (req.url.startsWith('/src/') || req.url === '/' || req.url === '/index.html') {
+        delete req.headers['if-none-match'];
+        delete req.headers['if-modified-since'];
+        const originalSetHeader = res.setHeader.bind(res);
+        res.setHeader = ((name: string, value: any) => {
+          const lower = name.toLowerCase();
+          if (lower === 'etag') {
+            return res;
+          }
+          if (lower === 'cache-control') {
+            return originalSetHeader(name, 'no-store, no-cache, must-revalidate');
+          }
+          return originalSetHeader(name, value);
+        }) as typeof res.setHeader;
+        originalSetHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+      next();
     });
     app.use(vite.middlewares);
   } else {
@@ -963,7 +993,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Pollos Karen Manager backend listening on http://0.0.0.0:${PORT}`);
   });
 }

@@ -1,7 +1,7 @@
 # Progreso de Implementación — Pollos Karen Manager
 
 **Última actualización**: 2026-11-25  
-**Estado general**: Conversión a aplicación 100% interna completada y verificada localmente (compilación, TypeScript, 26/26 pruebas automatizadas y escaneo de secretos en código y bundle `dist/`).
+**Estado general**: Conversión a aplicación 100% interna y retiro completo de Cocina Digital (KDS) completados y verificados localmente (2 roles operativos `admin` y `colaborador`, flujo directo POS con comandas térmicas físicas 58mm/80mm, colección histórica `/kitchen_orders` congelada solo lectura para `admin`).
 
 ## Estado por Fase
 - **Fase 0 (Higiene de secretos, CI y documentación base)**: Completada (`.gitignore`, `.env.example`, `scripts/scan-secrets.mjs`, `.github/workflows/ci-security.yml`, `README.md`, `docs/AUDITORIA.md`, `docs/PLAN_IMPLEMENTACION.md`, `docs/GESTION_SECRETOS.md`).
@@ -16,8 +16,10 @@
 - **Fase 9 (Pruebas automatizadas, concurrencia y documentación integral)**: Completada (`tests/security.test.ts` 10/10, `tests/operations.test.ts` 8/8, `tests/concurrency.test.ts` 8/8 y documentación completa en `/docs/`).
 - **Fase 10 (Conversión a aplicación exclusivamente interna)**: Completada — eliminados completamente `PublicMenuView`, rutas `?menu=table` / `?menu=expres`, endpoints `/api/public/*` (ahora bloqueados con `HTTP 410 Gone`), sincronización de catálogo público, polling de pedidos digitales, generación/rotación de QR y dependencias `qrcode` / `@types/qrcode`; módulo renombrado a **Configuración**; reglas de Firestore reforzadas para exigir `source == 'pos'` en pedidos nuevos manteniendo compatibilidad con registros históricos.
 
+- **Fase 11 (Retiro completo de Cocina Digital KDS y simplificación a 2 roles)**: Completada — eliminados `KitchenDisplayView.tsx`, pestaña Cocina del menú lateral, rol operativo `cocina`, suscripciones/escrituras en `kitchen_orders` y `docs/MANUAL_COCINA.md`. Cuentas históricas `cocina` bloqueadas sin eliminación ni conversión automática; colección histórica `kitchen_orders` congelada en `firestore.rules` (`allow read: if isAdmin(); allow write: if false;`) y excluida de restauraciones; botones POS actualizados (`Guardar e imprimir`, `Guardar comanda`, `Marcar entregada`, `Cobrar orden`) con mensajes honestos sobre solicitud de impresión al navegador y entrega directa sin dependencia de KDS.
+
 ## Acciones Pendientes que Requieren Confirmación o Entorno Externo
 1. Aprobar y desplegar `/firestore.rules` sobre el proyecto Firebase de producción (`funky-aloe-jxq1s`).
 2. Configurar variables privadas (`GEMINI_API_KEY`, `JARVIS_API_KEY`, `APP_URL`, `ALLOWED_ORIGINS`) en el entorno de producción.
 3. Ejecutar Gitleaks sobre el historial Git remoto en GitHub (`alediaz07/Pk-manager-`).
-4. Realizar pruebas físicas en el restaurante: impresora térmica 58mm/80mm, tablet de cocina y corte real de Internet.
+4. Realizar pruebas físicas en el restaurante: impresora térmica 58mm/80mm y corte real de Internet.

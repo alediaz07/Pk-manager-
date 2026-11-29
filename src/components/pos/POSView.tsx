@@ -6,8 +6,11 @@ import { formatCRC } from '../../utils/formatters';
 import {
   FINANCIAL_STATUS_LABELS,
   OPERATIONAL_STATUS_LABELS,
+  isDeliveryWithinCoverage,
+  isOrderActiveInPOS,
   resolveFinancialStatus,
   resolveOperationalStatus,
+  shouldReleaseTableForOrder,
 } from '../../utils/orderStateMachine';
 import { printPreCuenta } from '../../utils/thermalPrinter';
 import { CasadoProteinModal } from './CasadoProteinModal';
@@ -49,6 +52,7 @@ export const POSView: React.FC = () => {
     restaurantConfig,
     currentOrder,
     setCurrentOrder,
+    openOrderInPOS,
     createNewOrder,
     addItemToCurrentOrder,
     updateOrderItemQuantity,
@@ -56,7 +60,6 @@ export const POSView: React.FC = () => {
     setOrderObservations,
     setOrderDeliveryDetails,
     saveActiveOrder,
-    updateOrderStatus,
     markOrderDelivered,
     transferTableOrder,
     cancelOrder,
@@ -94,9 +97,16 @@ export const POSView: React.FC = () => {
   // If no order is active, initialize default table or ventana order
   const activeServiceType: ServiceType = currentOrder ? currentOrder.serviceType : 'mesa';
 
-  const activeUnpaidOrders = orders.filter(
-    o => o.paymentStatus !== 'paid' && o.status !== 'cancelled'
-  );
+  const activeOrders = orders.filter(isOrderActiveInPOS);
+
+  const isCurrentOrderPaid = !!currentOrder && resolveFinancialStatus(currentOrder) === 'paid';
+  const isCurrentOrderCancelled =
+    !!currentOrder && resolveOperationalStatus(currentOrder) === 'cancelled';
+  const isCurrentOrderReadOnly = isCurrentOrderPaid || isCurrentOrderCancelled;
+  const currentPaidAmount = Number(currentOrder?.paidAmount || 0);
+  const currentRemainingDue = currentOrder
+    ? Math.max(0, Math.round(currentOrder.total - currentPaidAmount))
+    : 0;
 
   const handleSelectService = (type: ServiceType) => {
     setSaveFeedback(null);
@@ -123,6 +133,13 @@ export const POSView: React.FC = () => {
 
   const handleProductClick = (product: ProductItem) => {
     setSaveFeedback(null);
+    if (isCurrentOrderReadOnly) {
+      setSaveFeedback({
+        type: 'error',
+        message: 'Esta orden ya fue pagada o anulada. Inicie una comanda nueva para agregar productos.',
+      });
+      return;
+    }
     if (product.isCasado) {
       setCasadoModalProduct(product);
     } else {
@@ -138,7 +155,7 @@ export const POSView: React.FC = () => {
   };
 
   const handleSaveOrder = async () => {
-    if (!currentOrder || currentOrder.items.length === 0 || isSavingOrder) return;
+    if (!currentOrder || currentOrder.items.length === 0 || isSavingOrder || isCurrentOrderReadOnly) return;
     setIsSavingOrder(true);
     setSaveFeedback(null);
     const res = await saveActiveOrder();
@@ -159,23 +176,83 @@ export const POSView: React.FC = () => {
 
   const handleSaveAndPrint = async () => {
     if (!currentOrder || currentOrder.items.length === 0 || isSavingOrder) return;
+    if (isCurrentOrderPaid) {
+      const printRes = printOrderTicket(currentOrder);
+      setSaveFeedback({
+        type: 'success',
+        message: printRes.printRequested
+          ? `Comanda ${currentOrder.orderNumber} enviada a reimpresión.`
+          : `Vista previa abierta para reimprimir ${currentOrder.orderNumber}.`,
+      });
+      setTimeout(() => setSaveFeedback(null), 4000);
+      return;
+    }
+    if (isCurrentOrderCancelled) return;
     setIsSavingOrder(true);
     setSaveFeedback(null);
     const res = await saveActiveOrder();
     setIsSavingOrder(false);
     if (res.success && res.order) {
+      const printRes = printOrderTicket(res.order);
       setSaveFeedback({
         type: 'success',
-        message: `Comanda ${res.order.orderNumber} guardada e impresa.`,
+        message: printRes.printRequested
+          ? `Comanda ${res.order.orderNumber} guardada. Se solicitó la impresión al navegador.`
+          : `Comanda ${res.order.orderNumber} guardada. Abra la vista previa para solicitar la impresión.`,
       });
-      printOrderTicket(res.order);
-      setTimeout(() => setSaveFeedback(null), 4000);
+      setTimeout(() => setSaveFeedback(null), 5000);
     } else {
       setSaveFeedback({
         type: 'error',
         message: res.error || 'No se pudo guardar la comanda.',
       });
     }
+  };
+
+  const handleMarkDelivered = async () => {
+    if (!currentOrder || currentOrder.items.length === 0 || isSavingOrder) return;
+    setSaveFeedback(null);
+    const alreadySaved = orders.some(o => o.id === currentOrder.id);
+    if (!alreadySaved) {
+      setIsSavingOrder(true);
+      const res = await saveActiveOrder();
+      setIsSavingOrder(false);
+      if (!res.success || !res.order) {
+        setSaveFeedback({
+          type: 'error',
+          message: res.error || 'No se pudo guardar la comanda antes de marcarla entregada.',
+        });
+        return;
+      }
+      const delRes = await markOrderDelivered(res.order.id);
+      if (!delRes.success) {
+        setSaveFeedback({
+          type: 'error',
+          message: delRes.error || 'No se pudo marcar la comanda como entregada.',
+        });
+        return;
+      }
+      setSaveFeedback({
+        type: 'success',
+        message: `Comanda ${res.order.orderNumber} guardada y marcada como entregada.`,
+      });
+      setTimeout(() => setSaveFeedback(null), 4000);
+      return;
+    }
+
+    const delRes = await markOrderDelivered(currentOrder.id);
+    if (!delRes.success) {
+      setSaveFeedback({
+        type: 'error',
+        message: delRes.error || 'No se pudo marcar la comanda como entregada.',
+      });
+      return;
+    }
+    setSaveFeedback({
+      type: 'success',
+      message: `Comanda ${currentOrder.orderNumber} marcada como entregada.`,
+    });
+    setTimeout(() => setSaveFeedback(null), 4000);
   };
 
   const handleConfirmCancelOrder = async (e: React.FormEvent) => {
@@ -279,7 +356,7 @@ export const POSView: React.FC = () => {
             title="Ver comandas activas en salón y cocina"
           >
             <ClipboardList className="w-4 h-4 text-amber-400" />
-            <span>Comandas ({activeUnpaidOrders.length})</span>
+            <span>Comandas ({activeOrders.length})</span>
           </button>
         </div>
 
@@ -293,7 +370,7 @@ export const POSView: React.FC = () => {
               .filter(t => t.active)
               .map(table => {
                 const isSelected = selectedTable?.id === table.id;
-                const isOccupied = table.status === 'activa';
+                const isOccupied = table.status === 'activa' || table.status === 'pendiente_pago';
                 return (
                   <button
                     key={table.id}
@@ -479,69 +556,74 @@ export const POSView: React.FC = () => {
         </div>
 
         {/* Exprés Delivery Details Panel */}
-        {currentOrder?.serviceType === 'expres' && (
-          <div className="p-3 bg-blue-50/70 border-b border-blue-200 text-xs space-y-2">
-            <div className="flex items-center justify-between font-bold text-blue-950">
-              <span className="flex items-center gap-1.5">
-                <Bike className="w-3.5 h-3.5 text-blue-700" />
-                Datos Envío Exprés (Radio ≤ {restaurantConfig.expressMaxRadiusKm} km)
-              </span>
-              <span className="text-[11px] bg-blue-100 text-blue-900 px-2 py-0.5 rounded-md">
-                Tarifa: {formatCRC(restaurantConfig.expressDeliveryFee)}
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
+        {currentOrder?.serviceType === 'expres' && (() => {
+          const coverageChecked = currentOrder.deliveryDetails
+            ? isDeliveryWithinCoverage(currentOrder.deliveryDetails)
+            : true;
+          const updateDelivery = (patch: Partial<NonNullable<RestaurantOrder['deliveryDetails']>>) => {
+            if (isCurrentOrderReadOnly) return;
+            setOrderDeliveryDetails({
+              customerName: currentOrder.deliveryDetails?.customerName || '',
+              customerPhone: currentOrder.deliveryDetails?.customerPhone || '',
+              address: currentOrder.deliveryDetails?.address || '',
+              reference: currentOrder.deliveryDetails?.reference || '',
+              deliveryFee: restaurantConfig.expressDeliveryFee,
+              withinCoverageRadius: coverageChecked,
+              ...patch,
+            });
+          };
+          return (
+            <div className="p-3 bg-blue-50/70 border-b border-blue-200 text-xs space-y-2">
+              <div className="flex items-center justify-between font-bold text-blue-950">
+                <span className="flex items-center gap-1.5">
+                  <Bike className="w-3.5 h-3.5 text-blue-700" />
+                  Datos Envío Exprés (Radio ≤ {restaurantConfig.expressMaxRadiusKm} km)
+                </span>
+                <span className="text-[11px] bg-blue-100 text-blue-900 px-2 py-0.5 rounded-md">
+                  Tarifa: {formatCRC(restaurantConfig.expressDeliveryFee)}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  disabled={isCurrentOrderReadOnly}
+                  value={currentOrder.deliveryDetails?.customerName || ''}
+                  onChange={e => updateDelivery({ customerName: e.target.value })}
+                  placeholder="Nombre cliente"
+                  className="px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs disabled:opacity-60"
+                />
+                <input
+                  type="tel"
+                  disabled={isCurrentOrderReadOnly}
+                  value={currentOrder.deliveryDetails?.customerPhone || ''}
+                  onChange={e => updateDelivery({ customerPhone: e.target.value })}
+                  placeholder="Teléfono"
+                  className="px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs disabled:opacity-60"
+                />
+              </div>
               <input
                 type="text"
-                value={currentOrder.deliveryDetails?.customerName || ''}
-                onChange={e =>
-                  setOrderDeliveryDetails({
-                    customerName: e.target.value,
-                    customerPhone: currentOrder.deliveryDetails?.customerPhone || '',
-                    address: currentOrder.deliveryDetails?.address || '',
-                    reference: currentOrder.deliveryDetails?.reference || '',
-                    deliveryFee: restaurantConfig.expressDeliveryFee,
-                    withinCoverage1Km: currentOrder.deliveryDetails?.withinCoverage1Km ?? true,
-                  })
-                }
-                placeholder="Nombre cliente"
-                className="px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs"
+                disabled={isCurrentOrderReadOnly}
+                value={currentOrder.deliveryDetails?.address || ''}
+                onChange={e => updateDelivery({ address: e.target.value })}
+                placeholder="Dirección exacta en La Uruca / punto de referencia"
+                className="w-full px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs disabled:opacity-60"
               />
-              <input
-                type="tel"
-                value={currentOrder.deliveryDetails?.customerPhone || ''}
-                onChange={e =>
-                  setOrderDeliveryDetails({
-                    customerName: currentOrder.deliveryDetails?.customerName || '',
-                    customerPhone: e.target.value,
-                    address: currentOrder.deliveryDetails?.address || '',
-                    reference: currentOrder.deliveryDetails?.reference || '',
-                    deliveryFee: restaurantConfig.expressDeliveryFee,
-                    withinCoverage1Km: currentOrder.deliveryDetails?.withinCoverage1Km ?? true,
-                  })
-                }
-                placeholder="Teléfono"
-                className="px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs"
-              />
+              <label className="flex items-center gap-2 text-[11px] font-semibold text-blue-900 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={isCurrentOrderReadOnly}
+                  checked={coverageChecked}
+                  onChange={e => updateDelivery({ withinCoverageRadius: e.target.checked })}
+                  className="rounded border-blue-300 text-blue-700 focus:ring-blue-500"
+                />
+                <span>
+                  Dirección dentro del radio de cobertura (≤ {restaurantConfig.expressMaxRadiusKm} km)
+                </span>
+              </label>
             </div>
-            <input
-              type="text"
-              value={currentOrder.deliveryDetails?.address || ''}
-              onChange={e =>
-                setOrderDeliveryDetails({
-                  customerName: currentOrder.deliveryDetails?.customerName || '',
-                  customerPhone: currentOrder.deliveryDetails?.customerPhone || '',
-                  address: e.target.value,
-                  reference: currentOrder.deliveryDetails?.reference || '',
-                  deliveryFee: restaurantConfig.expressDeliveryFee,
-                  withinCoverage1Km: currentOrder.deliveryDetails?.withinCoverage1Km ?? true,
-                })
-              }
-              placeholder="Dirección exacta en La Uruca / punto de referencia"
-              className="w-full px-2.5 py-1.5 bg-white rounded-lg border border-blue-200 text-xs"
-            />
-          </div>
-        )}
+          );
+        })()}
 
         {/* Observations box toggle */}
         {isNotesOpen && (
@@ -596,27 +678,33 @@ export const POSView: React.FC = () => {
                   <span className="font-black text-gray-900 text-sm">
                     {formatCRC(item.subtotal)}
                   </span>
-                  <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg p-0.5 shadow-2xs">
-                    <button
-                      onClick={() => updateOrderItemQuantity(item.id, -1)}
-                      className="w-6 h-6 rounded flex items-center justify-center text-gray-600 hover:bg-gray-100 active:bg-gray-200"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
-                    <span className="w-6 text-center font-bold text-xs">{item.quantity}</span>
-                    <button
-                      onClick={() => updateOrderItemQuantity(item.id, 1)}
-                      className="w-6 h-6 rounded flex items-center justify-center text-gray-600 hover:bg-gray-100 active:bg-gray-200"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
-                    <button
-                      onClick={() => removeOrderItem(item.id)}
-                      className="w-6 h-6 rounded flex items-center justify-center text-red-500 hover:bg-red-50 ml-1"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
+                  {isCurrentOrderReadOnly ? (
+                    <span className="px-2 py-0.5 rounded-lg bg-gray-100 border border-gray-200 font-bold text-[11px] text-gray-700">
+                      Cant: {item.quantity}
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg p-0.5 shadow-2xs">
+                      <button
+                        onClick={() => updateOrderItemQuantity(item.id, -1)}
+                        className="w-6 h-6 rounded flex items-center justify-center text-gray-600 hover:bg-gray-100 active:bg-gray-200"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <span className="w-6 text-center font-bold text-xs">{item.quantity}</span>
+                      <button
+                        onClick={() => updateOrderItemQuantity(item.id, 1)}
+                        className="w-6 h-6 rounded flex items-center justify-center text-gray-600 hover:bg-gray-100 active:bg-gray-200"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                      <button
+                        onClick={() => removeOrderItem(item.id)}
+                        className="w-6 h-6 rounded flex items-center justify-center text-red-500 hover:bg-red-50 ml-1"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             ))
@@ -653,6 +741,12 @@ export const POSView: React.FC = () => {
               <span>TOTAL:</span>
               <span className="text-red-600">{formatCRC(currentOrder?.total || 0)}</span>
             </div>
+            {currentOrder && currentPaidAmount > 0 && !isCurrentOrderPaid && (
+              <div className="flex justify-between text-[11px] font-bold text-blue-700">
+                <span>Abonado: {formatCRC(currentPaidAmount)}</span>
+                <span>Saldo: {formatCRC(currentRemainingDue)}</span>
+              </div>
+            )}
           </div>
 
           {/* Save Feedback Banner */}
@@ -676,7 +770,7 @@ export const POSView: React.FC = () => {
           {/* Action Buttons */}
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
-              disabled={!currentOrder || currentOrder.items.length === 0 || isSavingOrder}
+              disabled={!currentOrder || currentOrder.items.length === 0 || isSavingOrder || isCurrentOrderCancelled}
               onClick={handleSaveAndPrint}
               className="py-2.5 px-2 bg-gray-900 hover:bg-black text-white text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -685,11 +779,11 @@ export const POSView: React.FC = () => {
               ) : (
                 <Printer className="w-3.5 h-3.5" />
               )}
-              <span>Imprimir Cocina</span>
+              <span>{isCurrentOrderPaid ? 'Reimprimir comanda' : 'Guardar e imprimir'}</span>
             </button>
 
             <button
-              disabled={!currentOrder || currentOrder.items.length === 0 || isSavingOrder}
+              disabled={!currentOrder || currentOrder.items.length === 0 || isSavingOrder || isCurrentOrderReadOnly}
               onClick={handleSaveOrder}
               className="py-2.5 px-2 bg-white border border-gray-300 text-gray-800 text-xs font-bold rounded-xl flex items-center justify-center gap-1.5 hover:bg-gray-100 transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -698,7 +792,7 @@ export const POSView: React.FC = () => {
               ) : (
                 <Save className="w-3.5 h-3.5 text-red-600" />
               )}
-              <span>{isSavingOrder ? 'Guardando...' : 'Guardar / Autorizar'}</span>
+              <span>{isSavingOrder ? 'Guardando...' : 'Guardar comanda'}</span>
             </button>
           </div>
 
@@ -718,11 +812,11 @@ export const POSView: React.FC = () => {
               resolveOperationalStatus(currentOrder) !== 'cancelled' ? (
                 <button
                   type="button"
-                  onClick={() => markOrderDelivered(currentOrder.id)}
+                  onClick={handleMarkDelivered}
                   className="py-2 px-2 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold text-[11px] rounded-xl flex items-center justify-center gap-1 border border-blue-200 transition"
                 >
                   <PackageCheck className="w-3.5 h-3.5" />
-                  <span>Marcar Entregada</span>
+                  <span>Marcar entregada</span>
                 </button>
               ) : (
                 <div className="py-2 px-2 bg-emerald-50 text-emerald-700 font-bold text-[11px] rounded-xl flex items-center justify-center border border-emerald-200">
@@ -734,17 +828,32 @@ export const POSView: React.FC = () => {
 
           {/* Main Checkout Button */}
           <button
-            disabled={!currentOrder || currentOrder.items.length === 0}
+            disabled={
+              !currentOrder ||
+              currentOrder.items.length === 0 ||
+              isCurrentOrderReadOnly ||
+              currentRemainingDue <= 0
+            }
             onClick={() => {
-              if (currentOrder) {
+              if (currentOrder && !isCurrentOrderReadOnly) {
                 setOrderToPay(currentOrder);
                 setIsPaymentModalOpen(true);
               }
             }}
-            className="w-full py-3 bg-red-600 hover:bg-red-700 active:scale-98 text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-md transition disabled:opacity-50 disabled:cursor-not-allowed"
+            className={`w-full py-3 active:scale-98 text-white font-black text-sm rounded-xl flex items-center justify-center gap-2 shadow-md transition disabled:opacity-60 disabled:cursor-not-allowed ${
+              isCurrentOrderPaid
+                ? 'bg-emerald-600'
+                : 'bg-red-600 hover:bg-red-700'
+            }`}
           >
             <CreditCard className="w-4 h-4" />
-            <span>Cobrar Orden ({formatCRC(currentOrder?.total || 0)})</span>
+            <span>
+              {isCurrentOrderPaid
+                ? `Orden pagada (${formatCRC(currentOrder?.total || 0)})`
+                : currentPaidAmount > 0
+                ? `Cobrar saldo (${formatCRC(currentRemainingDue)})`
+                : `Cobrar orden (${formatCRC(currentOrder?.total || 0)})`}
+            </span>
           </button>
 
           {/* Admin Cancel Order Button */}
@@ -778,11 +887,7 @@ export const POSView: React.FC = () => {
           onClose={() => setIsActiveOrdersOpen(false)}
           orders={orders}
           onSelectOrder={ord => {
-            setCurrentOrder(ord);
-            if (ord.tableId) {
-              const matchedTable = tables.find(t => t.id === ord.tableId);
-              if (matchedTable) selectTable(matchedTable);
-            }
+            openOrderInPOS(ord);
           }}
           onPayOrder={ord => {
             setOrderToPay(ord);
@@ -792,8 +897,11 @@ export const POSView: React.FC = () => {
           onPrintTicket={ord => {
             printOrderTicket(ord);
           }}
-          onUpdateStatus={(orderId, status) => {
-            updateOrderStatus(orderId, status);
+          onMarkDelivered={async orderId => {
+            const res = await markOrderDelivered(orderId);
+            if (!res.success && res.error) {
+              setSaveFeedback({ type: 'error', message: res.error });
+            }
           }}
           onCancelOrder={(orderId, reason, disposition) => {
             cancelOrder(orderId, reason, disposition);
@@ -810,10 +918,22 @@ export const POSView: React.FC = () => {
             setIsPaymentModalOpen(false);
             setOrderToPay(null);
           }}
-          onSuccess={() => {
-            const nextOrder = createNewOrder('mesa');
-            setCurrentOrder(nextOrder);
+          onSuccess={paidOrder => {
             setOrderToPay(null);
+            if (!paidOrder) return;
+            if (paidOrder.serviceType === 'mesa') {
+              const matchedTable =
+                tables.find(t => t.id === paidOrder.tableId) || selectedTable || undefined;
+              if (shouldReleaseTableForOrder(paidOrder)) {
+                const nextOrder = createNewOrder('mesa', matchedTable);
+                setCurrentOrder(nextOrder);
+              } else {
+                openOrderInPOS(paidOrder);
+              }
+            } else {
+              const nextOrder = createNewOrder(paidOrder.serviceType);
+              setCurrentOrder(nextOrder);
+            }
           }}
         />
       )}

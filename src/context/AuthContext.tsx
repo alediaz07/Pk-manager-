@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import {
   User,
@@ -32,7 +32,6 @@ interface AuthContextType {
   role: UserRole | null;
   isAdmin: boolean;
   isColaborador: boolean;
-  isCocina: boolean;
   loading: boolean;
   authBlockedMessage: string | null;
   clearAuthBlockedMessage: () => void;
@@ -42,7 +41,7 @@ interface AuthContextType {
   loginWithEmail: (email: string, pass: string) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
   createStaffAccount: (email: string, pass: string, displayName: string, role: UserRole) => Promise<void>;
-  createUserInvite: (email: string, displayName: string, role: UserRole) => Promise<void>;
+  createUserInvite: (email: string, displayName: string, role: 'colaborador') => Promise<void>;
   revokeUserInvite: (email: string) => Promise<void>;
   updateUserRole: (targetUid: string, newRole: UserRole, email: string) => Promise<void>;
   toggleUserActive: (targetUid: string, currentActive: boolean) => Promise<void>;
@@ -85,14 +84,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthBlockedMessage(null);
   }, []);
 
-  useEffect(() => {
-    let unsubOwnProfile: (() => void) | null = null;
+  const unsubOwnProfileRef = useRef<(() => void) | null>(null);
 
+  const detachProfileListener = useCallback(() => {
+    if (unsubOwnProfileRef.current) {
+      unsubOwnProfileRef.current();
+      unsubOwnProfileRef.current = null;
+    }
+  }, []);
+
+  const detachAndSignOut = useCallback(async (blockedMessage?: string | null) => {
+    detachProfileListener();
+    setCurrentUser(null);
+    setAppUser(null);
+    setRole(null);
+    setUsersList([]);
+    setUserInvites([]);
+    if (blockedMessage !== undefined) {
+      setAuthBlockedMessage(blockedMessage);
+    }
+    // Allow React effects in POSContext and AuthContext to unsubscribe all Firestore listeners before token revocation
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await signOut(auth).catch(() => {});
+  }, [detachProfileListener]);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async user => {
-      if (unsubOwnProfile) {
-        unsubOwnProfile();
-        unsubOwnProfile = null;
-      }
+      detachProfileListener();
 
       if (!user) {
         setCurrentUser(null);
@@ -113,13 +131,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         // 1. Check /admins/{uid}
         const adminDocRef = doc(db, 'admins', user.uid);
-        let isAdminUser = isPrimaryAdmin;
+        let isAdminUser = false;
 
         try {
           const adminSnap = await getDoc(adminDocRef);
           if (adminSnap.exists()) {
             isAdminUser = true;
-          } else if (isPrimaryAdmin) {
+          } else if (isPrimaryAdmin && user.emailVerified) {
             await setDoc(adminDocRef, {
               email: user.email || PRIMARY_ADMIN_EMAIL,
               addedAt: new Date().toISOString(),
@@ -128,7 +146,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         } catch (e) {
           console.warn('Verificación de admins en Firestore:', e);
-          if (isPrimaryAdmin) isAdminUser = true;
+          if (isPrimaryAdmin && user.emailVerified) isAdminUser = true;
         }
 
         // 2. Check existing /users/{uid}
@@ -141,16 +159,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (userSnap.exists()) {
           const data = userSnap.data();
-          const storedRole = data.role as UserRole;
-          finalRole = isAdminUser
-            ? 'admin'
-            : storedRole === 'admin' || storedRole === 'colaborador' || storedRole === 'cocina'
-              ? storedRole
-              : 'colaborador';
+          const storedRole = String(data.role || '');
           displayName = data.displayName || displayName;
           isActive = data.active !== false;
-        } else if (isPrimaryAdmin || isAdminUser) {
-          // Bootstrap primary or pre-registered admin into /users/{uid}
+
+          if (isAdminUser) {
+            finalRole = 'admin';
+          } else if (storedRole === 'colaborador') {
+            finalRole = 'colaborador';
+          } else if (storedRole === 'admin') {
+            // Profile declares admin, but /admins/{uid} is missing and email is not verified primary admin
+            await detachAndSignOut(
+              'Su cuenta de administrador requiere verificación de correo o activación en /admins. Inicie sesión con Google o contacte al administrador principal.'
+            );
+            setLoading(false);
+            return;
+          } else if (storedRole === 'cocina') {
+            // Preserve historical user document intact; block operational access without auto-converting
+            await signOut(auth);
+            setCurrentUser(null);
+            setAppUser(null);
+            setRole(null);
+            setAuthBlockedMessage(
+              'El módulo de Cocina Digital (KDS) fue retirado. Su cuenta histórica con rol Cocina ya no tiene acceso operativo. Solicite al administrador reasignar su rol si requiere acceso al POS.'
+            );
+            setLoading(false);
+            return;
+          } else {
+            finalRole = null;
+          }
+        } else if (isAdminUser) {
+          // Bootstrap verified primary or pre-registered admin into /users/{uid}
           finalRole = 'admin';
           isActive = true;
           const newProfile: AppUser = {
@@ -163,19 +202,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           };
           await setDoc(userDocRef, newProfile);
         } else if (userEmail) {
-          // Check pre-authorized staff invitation created by an Administrator
+          // Check pre-authorized staff invitation created by an Administrator (colaborador only)
           const inviteId = normalizeInviteId(userEmail);
           try {
             const inviteRef = doc(db, 'user_invites', inviteId);
             const inviteSnap = await getDoc(inviteRef);
             if (inviteSnap.exists()) {
-              const inviteData = inviteSnap.data() as UserInvite;
+              const inviteData = inviteSnap.data() as UserInvite & { role?: string };
               if (
                 inviteData.active !== false &&
                 inviteData.email?.toLowerCase() === userEmail &&
-                (inviteData.role === 'colaborador' || inviteData.role === 'cocina')
+                inviteData.role === 'colaborador'
               ) {
-                finalRole = inviteData.role;
+                finalRole = 'colaborador';
                 displayName = inviteData.displayName || displayName;
                 isActive = true;
                 const nowIso = new Date().toISOString();
@@ -234,28 +273,33 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLoading(false);
 
         // 4. Real-time session revocation & role synchronization listener
-        unsubOwnProfile = onSnapshot(
+        unsubOwnProfileRef.current = onSnapshot(
           userDocRef,
           liveSnap => {
             if (!liveSnap.exists()) {
               if (!isPrimaryAdmin) {
-                setAuthBlockedMessage('Su perfil fue revocado por el administrador.');
-                signOut(auth).catch(() => {});
+                void detachAndSignOut('Su perfil fue revocado por el administrador.');
               }
               return;
             }
             const liveData = liveSnap.data();
             const liveActive = liveData.active !== false;
             if (!liveActive && !isPrimaryAdmin) {
-              setAuthBlockedMessage('Su cuenta ha sido suspendida por el administrador.');
-              signOut(auth).catch(() => {});
+              void detachAndSignOut('Su cuenta ha sido suspendida por el administrador.');
+              return;
+            }
+            const rawLiveRole = String(liveData.role || '');
+            if (!isPrimaryAdmin && rawLiveRole !== 'admin' && rawLiveRole !== 'colaborador') {
+              void detachAndSignOut(
+                rawLiveRole === 'cocina'
+                  ? 'El rol Cocina fue retirado y no tiene acceso operativo. Contacte al administrador.'
+                  : 'Su rol de acceso ya no está habilitado. Contacte al administrador.'
+              );
               return;
             }
             const liveRole: UserRole = isPrimaryAdmin
               ? 'admin'
-              : liveData.role === 'admin' || liveData.role === 'colaborador' || liveData.role === 'cocina'
-                ? liveData.role
-                : 'colaborador';
+              : (rawLiveRole as UserRole);
 
             setRole(liveRole);
             setAppUser({
@@ -267,16 +311,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             });
           },
           err => {
+            if (!auth.currentUser) return;
             console.warn('Escucha de perfil propio interrumpida:', err);
           }
         );
       } catch (error) {
         console.error('Error verificando autorización de usuario:', error);
-        await signOut(auth).catch(() => {});
-        setCurrentUser(null);
-        setAppUser(null);
-        setRole(null);
-        setAuthBlockedMessage(
+        await detachAndSignOut(
           'No fue posible verificar la autorización de su cuenta. Intente nuevamente o contacte al administrador.'
         );
         setLoading(false);
@@ -284,22 +325,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     return () => {
-      if (unsubOwnProfile) unsubOwnProfile();
+      detachProfileListener();
       unsubscribe();
     };
-  }, []);
+  }, [detachProfileListener, detachAndSignOut]);
 
   // Subscribe to users list & pre-authorized invites when logged in as admin
   useEffect(() => {
-    if (!currentUser || role !== 'admin') {
+    if (!currentUser || !auth.currentUser || role !== 'admin') {
       setUsersList([]);
       setUserInvites([]);
       return;
     }
 
+    let cancelled = false;
+
     const unsubUsers = onSnapshot(
       collection(db, 'users'),
       snapshot => {
+        if (cancelled) return;
         const list: AppUser[] = snapshot.docs.map(d => ({
           uid: d.id,
           ...(d.data() as Omit<AppUser, 'uid'>),
@@ -308,6 +352,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUsersList(list);
       },
       err => {
+        if (cancelled || !auth.currentUser) return;
         console.warn('Error cargando lista de usuarios:', err);
       }
     );
@@ -315,6 +360,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const unsubInvites = onSnapshot(
       collection(db, 'user_invites'),
       snapshot => {
+        if (cancelled) return;
         const list: UserInvite[] = snapshot.docs.map(d => ({
           id: d.id,
           ...(d.data() as Omit<UserInvite, 'id'>),
@@ -323,11 +369,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUserInvites(list);
       },
       err => {
+        if (cancelled || !auth.currentUser) return;
         console.warn('Error cargando invitaciones:', err);
       }
     );
 
     return () => {
+      cancelled = true;
       unsubUsers();
       unsubInvites();
     };
@@ -359,6 +407,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ) => {
     if (role !== 'admin') {
       throw new Error('Solo un administrador puede crear nuevas cuentas de personal.');
+    }
+    if (targetRole !== 'admin' && targetRole !== 'colaborador') {
+      throw new Error('Solo se permiten los roles operativos Administrador o Colaborador.');
     }
 
     const passError = validateStrongPassword(pass);
@@ -414,12 +465,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   };
 
-  const createUserInvite = async (email: string, displayName: string, targetRole: UserRole) => {
+  const createUserInvite = async (email: string, displayName: string, targetRole: 'colaborador') => {
     if (role !== 'admin') {
       throw new Error('Solo un administrador puede preautorizar correos de Google.');
     }
-    if (targetRole === 'admin') {
-      throw new Error('Por seguridad, cree cuentas de administrador directamente o promueva una cuenta verificada.');
+    if (targetRole !== 'colaborador') {
+      throw new Error('Las preautorizaciones con Google solo están habilitadas para el rol Colaborador.');
     }
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = displayName.trim();
@@ -450,6 +501,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const updateUserRole = async (targetUid: string, newRole: UserRole, email: string) => {
     if (role !== 'admin') {
       throw new Error('Solo un administrador puede modificar roles de usuarios.');
+    }
+    if (newRole !== 'admin' && newRole !== 'colaborador') {
+      throw new Error('Rol no permitido. Solo se admiten Administrador o Colaborador.');
     }
     if (email && email.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase() && newRole !== 'admin') {
       throw new Error('Por seguridad, no se puede degradar la cuenta del Administrador Principal.');
@@ -531,15 +585,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
-    await signOut(auth);
-    setCurrentUser(null);
-    setAppUser(null);
-    setRole(null);
+    await detachAndSignOut();
   };
 
   const isAdmin = role === 'admin';
   const isColaborador = role === 'colaborador';
-  const isCocina = role === 'cocina';
 
   return (
     <AuthContext.Provider
@@ -549,7 +599,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         role,
         isAdmin,
         isColaborador,
-        isCocina,
         loading,
         authBlockedMessage,
         clearAuthBlockedMessage,

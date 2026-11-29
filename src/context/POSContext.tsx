@@ -14,7 +14,7 @@ import {
   limit,
   increment,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType, sanitizeForFirestore } from '../config/firebase';
+import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from '../config/firebase';
 import { useAuth } from './AuthContext';
 import {
   RestaurantTable,
@@ -36,10 +36,13 @@ import {
   OrderStatus,
   OperationalOrderStatus,
   FinancialOrderStatus,
+  PaymentStatus,
+  OrderCounter,
+  PaymentSubmissionStatus,
+  PaymentVerificationResult,
   Recipe,
   PaymentRecord,
   DeliveryDetails,
-  KitchenOrderProjection,
   RestaurantConfig,
   Supplier,
   DenominationCount,
@@ -62,9 +65,18 @@ import {
   calculateExpectedCash,
   calculateIngredientConsumption,
   calculateOrderTotalsDetailed,
+  canTransitionOperationalStatus,
+  computeNextOrderSequence,
+  createDraftOrderNumber,
   DEFAULT_RESTAURANT_CONFIG,
+  extractSequenceFromOrderNumber,
+  isDeliveryWithinCoverage,
+  isOrderActiveInPOS,
+  isPendingOrderNumber,
+  normalizeDeliveryDetails,
   resolveFinancialStatus,
   resolveOperationalStatus,
+  shouldReleaseTableForOrder,
   toLegacyOrderStatus,
 } from '../utils/orderStateMachine';
 import {
@@ -80,7 +92,7 @@ import {
   removeOfflineMutation,
   updateOfflineMutationStatus,
   getOfflinePendingCount,
-} from '../utils/offlineQueue';
+} from '../utils/offlineStorage';
 import {
   buildSanitizedBackup,
   restoreBackupInChunks,
@@ -90,10 +102,17 @@ import {
 import { POLLOS_KAREN_CATEGORIES, POLLOS_KAREN_PRODUCTS } from '../config/pollosKarenCatalog';
 import {
   buildCashRegisterClosePatch,
+  buildDeterministicInventoryMovementId,
   buildDeterministicPaymentId,
   buildPurchaseInvoiceLockId,
+  computeOrderInventoryDeductionPlan,
+  evaluateTableAssignment,
   evaluateTransactionalPayment,
+  isLikelyNetworkOrAmbiguousError,
 } from '../utils/concurrencyGuards';
+
+const toLegacyPaymentStatus = (fin: FinancialOrderStatus): PaymentStatus =>
+  fin === 'partially_refunded' ? 'refunded' : fin === 'voided' ? 'unpaid' : fin;
 
 export interface RecipeFormulaDoc {
   id: string;
@@ -137,32 +156,6 @@ const CLOSED_PLACEHOLDER_REGISTER = (dateStr: string): CashRegister => ({
   expectedCash: 0,
 });
 
-function buildKitchenProjection(order: RestaurantOrder, opStatus: OperationalOrderStatus): KitchenOrderProjection {
-  const nowIso = new Date().toISOString();
-  return {
-    id: order.id,
-    orderId: order.id,
-    orderNumber: order.orderNumber,
-    serviceType: order.serviceType,
-    tableName: order.tableName,
-    operationalStatus: opStatus,
-    items: order.items.map(it => ({
-      id: it.id,
-      name: it.name,
-      quantity: it.quantity,
-      selectedProtein: it.selectedProtein,
-      notes: it.notes,
-    })),
-    observations: order.observations,
-    createdAt: order.createdAt || nowIso,
-    operationalDate: order.operationalDate || getCostaRicaDateString(),
-    authorizedAt: order.authorizedAt || order.createdAt || nowIso,
-    startedAt: order.startedAt,
-    readyAt: order.readyAt,
-    updatedAt: nowIso,
-  };
-}
-
 interface POSContextType {
   // Config
   restaurantConfig: RestaurantConfig;
@@ -187,9 +180,9 @@ interface POSContextType {
 
   // Active Orders & Separated States
   orders: RestaurantOrder[];
-  kitchenOrders: KitchenOrderProjection[];
   currentOrder: RestaurantOrder | null;
   setCurrentOrder: (order: RestaurantOrder | null) => void;
+  openOrderInPOS: (order: RestaurantOrder) => void;
   createNewOrder: (serviceType: ServiceType, table?: RestaurantTable) => RestaurantOrder;
   addItemToCurrentOrder: (product: ProductItem, protein?: CasadoProtein, notes?: string) => void;
   updateOrderItemQuantity: (lineItemId: string, delta: number) => void;
@@ -197,15 +190,8 @@ interface POSContextType {
   setOrderObservations: (observations: string) => void;
   setOrderDeliveryDetails: (details: DeliveryDetails | undefined) => void;
   setOrderDiscount: (discount: number, reason?: string) => void;
-  saveActiveOrder: (options?: {
-    authorizeToKitchen?: boolean;
-  }) => Promise<{ success: boolean; order?: RestaurantOrder; error?: string }>;
-  authorizeOrderToKitchen: (orderId: string) => Promise<{ success: boolean; error?: string }>;
-  updateKitchenOrderStatus: (
-    orderId: string,
-    nextStatus: 'in_preparation' | 'ready'
-  ) => Promise<void>;
-  markOrderDelivered: (orderId: string) => Promise<void>;
+  saveActiveOrder: () => Promise<{ success: boolean; order?: RestaurantOrder; error?: string }>;
+  markOrderDelivered: (orderId: string) => Promise<{ success: boolean; error?: string }>;
   updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<void>;
   cancelOrder: (
     orderId: string,
@@ -225,9 +211,9 @@ interface POSContextType {
     splitSelections: Array<{ lineItemId: string; quantity: number }>
   ) => Promise<{ success: boolean; newOrder?: RestaurantOrder; error?: string }>;
 
-  // Kitchen Tickets
+  // Kitchen Tickets (Thermal Printing)
   kitchenTickets: KitchenTicket[];
-  printOrderTicket: (order: RestaurantOrder) => void;
+  printOrderTicket: (order: RestaurantOrder) => { ticket: KitchenTicket; printRequested: boolean };
   activeTicketToPrint: KitchenTicket | null;
   setActiveTicketToPrint: (ticket: KitchenTicket | null) => void;
 
@@ -241,13 +227,23 @@ interface POSContextType {
   cashMovements: CashMovement[];
   recordOrderPayment: (
     orderId: string,
-    entries: PaymentEntryInput[]
+    entries: PaymentEntryInput[],
+    options?: { attemptKey?: string }
   ) => Promise<{
     success: boolean;
+    status: PaymentSubmissionStatus;
+    attemptKey?: string;
+    expectedPaymentIds?: string[];
     change?: number;
     payments?: PaymentRecord[];
+    order?: RestaurantOrder;
+    isFullyPaid?: boolean;
     error?: string;
   }>;
+  verifyPaymentAttempt: (
+    orderId: string,
+    expectedPaymentIds: string[]
+  ) => Promise<PaymentVerificationResult>;
   completeOrderPayment: (
     orderId: string,
     method: PaymentMethod,
@@ -333,7 +329,7 @@ interface POSContextType {
 const POSContext = createContext<POSContextType | undefined>(undefined);
 
 export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser, appUser, role, isAdmin, isCocina } = useAuth();
+  const { currentUser, appUser, role, isAdmin } = useAuth();
 
   const [isOnline, setIsOnline] = useState<boolean>(
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -351,9 +347,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [products, setProducts] = useState<ProductItem[]>(INITIAL_PRODUCTS);
   const [selectedTable, setSelectedTable] = useState<RestaurantTable | null>(null);
 
-  // Orders & KDS
+  // Orders
   const [orders, setOrders] = useState<RestaurantOrder[]>([]);
-  const [kitchenOrders, setKitchenOrders] = useState<KitchenOrderProjection[]>([]);
   const [currentOrder, setCurrentOrder] = useState<RestaurantOrder | null>(null);
 
   // Tickets & Payments
@@ -391,6 +386,55 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const isStaff = role === 'admin' || role === 'colaborador';
 
+  // Phase 1 internal refs: per-table unsaved drafts, race-safe table selection, in-flight payment locks, counter seed
+  const tableDraftsRef = useRef<Record<string, RestaurantOrder>>({});
+  const selectedTableIdRef = useRef<string | null>(null);
+  const inFlightPaymentsRef = useRef<Set<string>>(new Set());
+  const historicalMaxSeqRef = useRef<number>(0);
+
+  // Keep selectedTable synced with live Firestore table updates
+  useEffect(() => {
+    if (!selectedTable) return;
+    const live = tables.find(t => t.id === selectedTable.id);
+    if (
+      live &&
+      (live.status !== selectedTable.status ||
+        live.currentOrderId !== selectedTable.currentOrderId ||
+        live.active !== selectedTable.active ||
+        live.name !== selectedTable.name)
+    ) {
+      setSelectedTable(live);
+    }
+  }, [tables, selectedTable]);
+
+  // Keep historical max order sequence tracked across loaded orders for counter bootstrap
+  useEffect(() => {
+    for (const o of orders) {
+      const seq = extractSequenceFromOrderNumber(o.orderNumber);
+      if (seq > historicalMaxSeqRef.current) {
+        historicalMaxSeqRef.current = seq;
+      }
+    }
+  }, [orders]);
+
+  // Keep persisted currentOrder synced if updated externally (e.g. paid/delivered on another device)
+  useEffect(() => {
+    if (!currentOrder) return;
+    const live = orders.find(o => o.id === currentOrder.id);
+    if (!live) return;
+    const statusChanged =
+      live.paymentStatus !== currentOrder.paymentStatus ||
+      live.financialStatus !== currentOrder.financialStatus ||
+      live.operationalStatus !== currentOrder.operationalStatus ||
+      live.status !== currentOrder.status ||
+      live.paidAmount !== currentOrder.paidAmount ||
+      live.orderNumber !== currentOrder.orderNumber ||
+      live.tableId !== currentOrder.tableId;
+    if (statusChanged && live.updatedAt >= currentOrder.updatedAt) {
+      setCurrentOrder(live);
+    }
+  }, [orders, currentOrder]);
+
   const getActorName = useCallback(
     () => appUser?.displayName || currentUser?.email || 'Operador',
     [appUser, currentUser]
@@ -407,7 +451,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reason: string,
       details?: string
     ) => {
-      if (!currentUser || isCocina) return;
+      if (!currentUser || !isStaff) return;
       const logId = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       const entry: AuditLog = {
         id: logId,
@@ -427,18 +471,34 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         console.warn('No se pudo registrar auditoría:', err);
       }
     },
-    [currentUser, isCocina, getActorName]
+    [currentUser, isStaff, getActorName]
   );
 
   // ------------------------------------------------------------------------
   // ROLE-SCOPED & BOUNDED FIRESTORE SUBSCRIPTIONS
   // ------------------------------------------------------------------------
   useEffect(() => {
-    if (!currentUser || !role) return;
+    if (!currentUser || !auth.currentUser || !isStaff) return;
 
+    let cancelled = false;
     const unsubs: Array<() => void> = [];
+    const handleSnapshotError = (path: string, err: unknown) => {
+      // Ignore expected transient denials fired right as a user signs out or listener detaches
+      if (cancelled || !auth.currentUser) return;
+      const errInfo = {
+        error: err instanceof Error ? err.message : String(err),
+        operationType: OperationType.LIST,
+        path,
+        authInfo: {
+          userId: auth.currentUser?.uid,
+          email: auth.currentUser?.email,
+          emailVerified: auth.currentUser?.emailVerified,
+        },
+      };
+      console.warn(`[Firestore listener:${path}]`, JSON.stringify(errInfo));
+    };
 
-    // 1. Restaurant Config (all active roles)
+    // 1. Restaurant Config (Admin & Colaborador)
     unsubs.push(
       onSnapshot(
         doc(db, 'restaurant_config', 'main'),
@@ -450,55 +510,50 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             });
           }
         },
-        err => console.warn('Config listener:', err)
+        err => handleSnapshotError('restaurant_config/main', err)
       )
     );
 
-    // 2. Sanitized Kitchen Orders (all active roles — primary feed for Cocina KDS!)
+    // 2. Staff & Admin Operational Listeners (all bounded; zero reads to historical kitchen_orders)
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'kitchen_orders'), orderBy('authorizedAt', 'desc'), limit(80)),
+        collection(db, 'categories'),
         snap => {
-          const list = snap.docs.map(d => d.data() as KitchenOrderProjection);
-          setKitchenOrders(list);
+          if (!snap.empty) {
+            const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<ProductCategory, 'id'>) }));
+            list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+            setCategories(list);
+          }
         },
-        err => console.warn('Kitchen orders listener:', err)
+        err => handleSnapshotError('categories', err)
       )
     );
 
-    // STRICT ISOLATION: Cocina role stops here (zero reads to orders, cash, costs, or admin collections!)
-    if (role === 'cocina') {
-      return () => unsubs.forEach(u => u());
-    }
-
-    // 3. Staff & Admin Operational Listeners (all bounded)
     unsubs.push(
-      onSnapshot(collection(db, 'categories'), snap => {
-        if (!snap.empty) {
-          const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<ProductCategory, 'id'>) }));
-          list.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-          setCategories(list);
-        }
-      })
+      onSnapshot(
+        collection(db, 'products'),
+        snap => {
+          if (!snap.empty) {
+            const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<ProductItem, 'id'>) }));
+            setProducts(list);
+          }
+        },
+        err => handleSnapshotError('products', err)
+      )
     );
 
     unsubs.push(
-      onSnapshot(collection(db, 'products'), snap => {
-        if (!snap.empty) {
-          const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<ProductItem, 'id'>) }));
-          setProducts(list);
-        }
-      })
-    );
-
-    unsubs.push(
-      onSnapshot(collection(db, 'tables'), snap => {
-        if (!snap.empty) {
-          const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<RestaurantTable, 'id'>) }));
-          list.sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
-          setTables(list);
-        }
-      })
+      onSnapshot(
+        collection(db, 'tables'),
+        snap => {
+          if (!snap.empty) {
+            const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<RestaurantTable, 'id'>) }));
+            list.sort((a, b) => (a.number ?? 0) - (b.number ?? 0));
+            setTables(list);
+          }
+        },
+        err => handleSnapshotError('tables', err)
+      )
     );
 
     unsubs.push(
@@ -516,7 +571,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
           setOrders(list);
         },
-        err => console.warn('Orders listener:', err)
+        err => handleSnapshotError('orders', err)
       )
     );
 
@@ -526,7 +581,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         snap => {
           setPayments(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<PaymentRecord, 'id'>) })));
         },
-        err => console.warn('Payments listener:', err)
+        err => handleSnapshotError('payments', err)
       )
     );
 
@@ -538,7 +593,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<KitchenTicket, 'id'>) }))
           );
         },
-        err => console.warn('Tickets listener:', err)
+        err => handleSnapshotError('kitchen_tickets', err)
       )
     );
 
@@ -549,7 +604,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<CashRegister, 'id'>) }));
           setCashRegistersHistory(list);
         },
-        err => console.warn('Cash registers listener:', err)
+        err => handleSnapshotError('cash_registers', err)
       )
     );
 
@@ -561,7 +616,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<CashMovement, 'id'>) }))
           );
         },
-        err => console.warn('Cash movements listener:', err)
+        err => handleSnapshotError('cash_movements', err)
       )
     );
 
@@ -573,20 +628,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<RecipeFormulaDoc, 'id'>) }))
           );
         },
-        err => console.warn('Recipe formulas listener:', err)
+        err => handleSnapshotError('recipe_formulas', err)
       )
     );
 
     // 4. Strictly Admin-Only Collections (Costs, Inventory, Purchases, Suppliers, Expenses, Audit)
     if (isAdmin) {
       unsubs.push(
-        onSnapshot(collection(db, 'inventory_items'), snap => {
-          if (!snap.empty) {
-            setInventory(
-              snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<InventoryItem, 'id'>) }))
-            );
-          }
-        })
+        onSnapshot(
+          collection(db, 'inventory_items'),
+          snap => {
+            if (!snap.empty) {
+              setInventory(
+                snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<InventoryItem, 'id'>) }))
+              );
+            }
+          },
+          err => handleSnapshotError('inventory_items', err)
+        )
       );
 
       unsubs.push(
@@ -596,24 +655,33 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setInventoryMovements(
               snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<InventoryMovement, 'id'>) }))
             );
-          }
+          },
+          err => handleSnapshotError('inventory_movements', err)
         )
       );
 
       unsubs.push(
-        onSnapshot(collection(db, 'recipes'), snap => {
-          if (!snap.empty) {
-            setRecipes(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<Recipe, 'id'>) })));
-          }
-        })
+        onSnapshot(
+          collection(db, 'recipes'),
+          snap => {
+            if (!snap.empty) {
+              setRecipes(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<Recipe, 'id'>) })));
+            }
+          },
+          err => handleSnapshotError('recipes', err)
+        )
       );
 
       unsubs.push(
-        onSnapshot(collection(db, 'suppliers'), snap => {
-          const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<Supplier, 'id'>) }));
-          list.sort((a, b) => a.name.localeCompare(b.name));
-          setSuppliers(list);
-        })
+        onSnapshot(
+          collection(db, 'suppliers'),
+          snap => {
+            const list = snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<Supplier, 'id'>) }));
+            list.sort((a, b) => a.name.localeCompare(b.name));
+            setSuppliers(list);
+          },
+          err => handleSnapshotError('suppliers', err)
+        )
       );
 
       unsubs.push(
@@ -623,7 +691,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setPurchases(
               snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<PurchaseRecord, 'id'>) }))
             );
-          }
+          },
+          err => handleSnapshotError('purchases', err)
         )
       );
 
@@ -634,7 +703,8 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setExpenses(
               snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<OperatingExpense, 'id'>) }))
             );
-          }
+          },
+          err => handleSnapshotError('operating_expenses', err)
         )
       );
 
@@ -643,20 +713,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           query(collection(db, 'audit_logs'), orderBy('timestamp', 'desc'), limit(200)),
           snap => {
             setAuditLogs(snap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) })));
-          }
+          },
+          err => handleSnapshotError('audit_logs', err)
         )
       );
     }
 
-    return () => unsubs.forEach(u => u());
-  }, [currentUser, role, isAdmin]);
+    return () => {
+      cancelled = true;
+      unsubs.forEach(u => u());
+    };
+  }, [currentUser, role, isAdmin, isStaff]);
 
   // ------------------------------------------------------------------------
   // SAFE INITIAL SEEDING FOR EMPTY FRESH WORKSPACE (Admin only, NEVER overwrites real data)
   // ------------------------------------------------------------------------
   const seededRef = useRef(false);
   useEffect(() => {
-    if (!currentUser || !isAdmin || seededRef.current) return;
+    if (!currentUser || !auth.currentUser || !isAdmin || seededRef.current) return;
     seededRef.current = true;
 
     (async () => {
@@ -732,7 +806,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // ------------------------------------------------------------------------
   const syncOfflineQueue = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (!currentUser || isCocina) return;
+    if (!currentUser || !isStaff) return;
 
     const [queuedOrders, queuedMutations] = await Promise.all([
       getOfflineOrders(),
@@ -743,8 +817,142 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { _offlineSyncPending, _offlineUserId, _offlineDeviceId, _offlineSavedAt, ...clean } =
           qOrder as any;
-        await setDoc(doc(db, 'orders', clean.id), sanitizeForFirestore(clean), { merge: true });
-        await removeOfflineOrder(clean.id);
+        const cleanOrder = clean as RestaurantOrder;
+        const historicalNums = orders.map(o => o.orderNumber);
+        const nowIso = new Date().toISOString();
+
+        await runTransaction(db, async tx => {
+          const orderRef = doc(db, 'orders', cleanOrder.id);
+          const counterRef = doc(db, 'counters', 'orders');
+          const tableRef =
+            cleanOrder.serviceType === 'mesa' && cleanOrder.tableId
+              ? doc(db, 'tables', cleanOrder.tableId)
+              : null;
+
+          const [orderSnap, counterSnap, tableSnap] = await Promise.all([
+            tx.get(orderRef),
+            isPendingOrderNumber(cleanOrder.orderNumber) ? tx.get(counterRef) : Promise.resolve(null),
+            tableRef ? tx.get(tableRef) : Promise.resolve(null),
+          ]);
+
+          let otherOrderSnap = null;
+          if (tableSnap?.exists()) {
+            const tbl = tableSnap.data() as RestaurantTable;
+            if (tbl.currentOrderId && tbl.currentOrderId !== cleanOrder.id) {
+              otherOrderSnap = await tx.get(doc(db, 'orders', tbl.currentOrderId));
+            }
+          }
+
+          if (tableRef) {
+            const tblCheck = evaluateTableAssignment({
+              liveTable: tableSnap?.exists() ? (tableSnap.data() as RestaurantTable) : null,
+              incomingOrderId: cleanOrder.id,
+              existingTableOrder: otherOrderSnap?.exists()
+                ? (otherOrderSnap.data() as RestaurantOrder)
+                : null,
+            });
+            if (!tblCheck.ok) {
+              throw new Error(tblCheck.error);
+            }
+          }
+
+          let finalOrderNumber = cleanOrder.orderNumber;
+          if (isPendingOrderNumber(finalOrderNumber) && counterSnap !== null) {
+            const liveCounterSeq = counterSnap.exists()
+              ? Number((counterSnap.data() as OrderCounter).lastSequence || 0)
+              : 0;
+            const { nextSequence, historicalMax } = computeNextOrderSequence(
+              Math.max(liveCounterSeq, historicalMaxSeqRef.current),
+              historicalNums
+            );
+            finalOrderNumber = generateOrderNumber(cleanOrder.serviceType, nextSequence);
+            if (counterSnap.exists()) {
+              tx.update(counterRef, { lastSequence: nextSequence, updatedAt: nowIso });
+            } else {
+              tx.set(counterRef, {
+                id: 'orders',
+                lastSequence: nextSequence,
+                updatedAt: nowIso,
+                initializedFromHistoricalMax: Math.max(historicalMax, historicalMaxSeqRef.current),
+              });
+            }
+          }
+
+          let itemsToSave = cleanOrder.items;
+          let inventoryDeducted = Boolean(cleanOrder.inventoryDeducted);
+          let inventoryDeductedAt = cleanOrder.inventoryDeductedAt;
+
+          if (restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth') {
+            const plan = computeOrderInventoryDeductionPlan({
+              items: cleanOrder.items,
+              isAdmin,
+              recipes,
+              recipeFormulas,
+              inventory,
+            });
+            if (plan.deltas.length > 0) {
+              for (const d of plan.deltas) {
+                tx.update(doc(db, 'inventory_items', d.itemId), {
+                  currentStock: increment(-d.deltaQty),
+                  updatedAt: nowIso,
+                });
+                const movId = buildDeterministicInventoryMovementId(
+                  cleanOrder.id,
+                  d.itemId,
+                  `sync_${String(d.deltaQty).replace('.', '_')}`
+                );
+                tx.set(
+                  doc(db, 'inventory_movements', movId),
+                  sanitizeForFirestore({
+                    id: movId,
+                    itemId: d.itemId,
+                    itemName: d.itemName,
+                    type: 'consumption',
+                    quantity: d.deltaQty,
+                    previousStock: d.previousStock,
+                    newStock: d.newStock,
+                    reason: `Consumo automático orden ${finalOrderNumber} (sincronizada)`,
+                    referenceId: cleanOrder.id,
+                    performedBy: getActorName(),
+                    createdAt: nowIso,
+                  })
+                );
+              }
+              itemsToSave = plan.updatedItems;
+              inventoryDeducted = true;
+              inventoryDeductedAt = inventoryDeductedAt || nowIso;
+            }
+          }
+
+          const syncedOrder: RestaurantOrder = {
+            ...cleanOrder,
+            orderNumber: finalOrderNumber,
+            items: itemsToSave,
+            inventoryDeducted,
+            inventoryDeductedAt,
+            updatedAt: nowIso,
+          };
+
+          if (orderSnap.exists()) {
+            tx.set(orderRef, sanitizeForFirestore(syncedOrder), { merge: true });
+          } else {
+            tx.set(orderRef, sanitizeForFirestore(syncedOrder));
+          }
+
+          if (tableRef && tableSnap?.exists()) {
+            const release = shouldReleaseTableForOrder(syncedOrder);
+            const tbl = tableSnap.data() as RestaurantTable;
+            if (!release || !tbl.currentOrderId || tbl.currentOrderId === syncedOrder.id) {
+              tx.update(tableRef, {
+                status: release ? 'libre' : 'activa',
+                currentOrderId: release ? null : syncedOrder.id,
+                updatedAt: nowIso,
+              });
+            }
+          }
+        });
+
+        await removeOfflineOrder(cleanOrder.id);
       } catch (err) {
         console.warn('Error sincronizando orden offline:', err);
       }
@@ -874,7 +1082,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const remaining = await getOfflinePendingCount();
     setPendingOfflineCount(remaining);
-  }, [currentUser, isCocina, activeCashRegister?.id, getActorName]);
+  }, [currentUser, isStaff, activeCashRegister?.id, getActorName]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -967,9 +1175,93 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // ------------------------------------------------------------------------
-  // TABLES & QR MANAGEMENT
+  // TABLES & INDEPENDENT PER-TABLE ORDER MANAGEMENT
   // ------------------------------------------------------------------------
-  const selectTable = (table: RestaurantTable | null) => setSelectedTable(table);
+  const stashCurrentUnsavedTableDraft = (prevOrder: RestaurantOrder | null) => {
+    if (!prevOrder || prevOrder.serviceType !== 'mesa' || !prevOrder.tableId) return;
+    const isPersisted = orders.some(o => o.id === prevOrder.id);
+    if (!isPersisted && prevOrder.items.length > 0) {
+      tableDraftsRef.current[prevOrder.tableId] = prevOrder;
+    } else if (!isPersisted && prevOrder.items.length === 0) {
+      delete tableDraftsRef.current[prevOrder.tableId];
+    }
+  };
+
+  const openOrderInPOS = (order: RestaurantOrder) => {
+    stashCurrentUnsavedTableDraft(currentOrder);
+    if (order.serviceType === 'mesa' && order.tableId) {
+      const matchedTable = tables.find(t => t.id === order.tableId) || null;
+      selectedTableIdRef.current = matchedTable?.id || order.tableId;
+      setSelectedTable(matchedTable);
+      if (matchedTable) {
+        delete tableDraftsRef.current[matchedTable.id];
+      }
+    } else {
+      selectedTableIdRef.current = null;
+      setSelectedTable(null);
+    }
+    setCurrentOrder(order);
+  };
+
+  const selectTable = (table: RestaurantTable | null) => {
+    stashCurrentUnsavedTableDraft(currentOrder);
+
+    if (!table) {
+      selectedTableIdRef.current = null;
+      setSelectedTable(null);
+      return;
+    }
+
+    const liveTable = tables.find(t => t.id === table.id) || table;
+    selectedTableIdRef.current = liveTable.id;
+    setSelectedTable(liveTable);
+
+    // 1. Prefer the exact order linked on the table document if still active
+    const linkedOrder = liveTable.currentOrderId
+      ? orders.find(o => o.id === liveTable.currentOrderId && isOrderActiveInPOS(o))
+      : undefined;
+
+    // 2. Fallback: find any active mesa order for this table in live orders
+    const fallbackActiveOrder =
+      linkedOrder ||
+      orders.find(
+        o => o.serviceType === 'mesa' && o.tableId === liveTable.id && isOrderActiveInPOS(o)
+      );
+
+    if (fallbackActiveOrder) {
+      delete tableDraftsRef.current[liveTable.id];
+      setCurrentOrder(fallbackActiveOrder);
+      return;
+    }
+
+    // 3. If table has a linked order ID not present in the recent 250-order window, hydrate from Firestore
+    if (liveTable.currentOrderId && isOnline) {
+      const targetTableId = liveTable.id;
+      const targetOrderId = liveTable.currentOrderId;
+      getDoc(doc(db, 'orders', targetOrderId))
+        .then(snap => {
+          if (selectedTableIdRef.current !== targetTableId) return;
+          if (snap.exists()) {
+            const fetched = { id: snap.id, ...snap.data() } as RestaurantOrder;
+            if (isOrderActiveInPOS(fetched)) {
+              delete tableDraftsRef.current[targetTableId];
+              setCurrentOrder(fetched);
+              return;
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    // 4. Restore unsaved draft for this specific table if one exists, otherwise create a fresh draft
+    const savedDraft = tableDraftsRef.current[liveTable.id];
+    if (savedDraft) {
+      setCurrentOrder(savedDraft);
+      return;
+    }
+
+    createNewOrder('mesa', liveTable);
+  };
 
   const updateTableStatus = async (
     tableId: string,
@@ -1020,130 +1312,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // ------------------------------------------------------------------------
-  // DELTA INVENTORY DEDUCTION (RESPECTS yieldPortions + convertToInventoryUnit)
-  // ------------------------------------------------------------------------
-  const deductInventoryDeltaForOrder = async (
-    order: RestaurantOrder
-  ): Promise<OrderLineItem[]> => {
-    const nowIso = new Date().toISOString();
-    const updatedItems: OrderLineItem[] = [];
-    const consumptionDeltas = new Map<
-      string,
-      { itemId: string; itemName: string; deltaQty: number; unit: string }
-    >();
-
-    for (const item of order.items) {
-      const alreadyDeducted = Number(item.deductedQuantity || 0);
-      const pendingQty = item.quantity - alreadyDeducted;
-      let historicalUnitCost = item.historicalUnitCost;
-
-      if (pendingQty > 0) {
-        // Match admin Recipe (with cost) OR zero-cost RecipeFormula (for Colaborador)
-        const adminRecipe = isAdmin
-          ? recipes.find(
-              r =>
-                r.productId === item.productId &&
-                (!r.protein || r.protein === item.selectedProtein)
-            )
-          : undefined;
-
-        const formula = !adminRecipe
-          ? recipeFormulas.find(
-              f =>
-                f.productId === item.productId &&
-                (!f.protein || f.protein === item.selectedProtein)
-            )
-          : undefined;
-
-        if (adminRecipe && adminRecipe.autoDeductEnabled) {
-          historicalUnitCost = adminRecipe.calculatedCost;
-          for (const ing of adminRecipe.ingredients) {
-            const invItem = inventory.find(i => i.id === ing.itemId);
-            if (!invItem) continue;
-            const calc = calculateIngredientConsumption(
-              pendingQty,
-              adminRecipe.yieldPortions || 1,
-              ing.quantity,
-              ing.unit,
-              invItem.unit
-            );
-            if (!calc.compatible || calc.deductedQty <= 0) continue;
-            const cur = consumptionDeltas.get(invItem.id) || {
-              itemId: invItem.id,
-              itemName: invItem.name,
-              deltaQty: 0,
-              unit: invItem.unit,
-            };
-            cur.deltaQty = Math.round((cur.deltaQty + calc.deductedQty) * 10000) / 10000;
-            consumptionDeltas.set(invItem.id, cur);
-          }
-        } else if (formula && formula.autoDeductEnabled) {
-          for (const ing of formula.ingredients) {
-            const calc = calculateIngredientConsumption(
-              pendingQty,
-              formula.yieldPortions || 1,
-              ing.quantity,
-              normalizeUnitString(ing.unit),
-              normalizeUnitString(ing.inventoryUnit)
-            );
-            if (!calc.compatible || calc.deductedQty <= 0) continue;
-            const cur = consumptionDeltas.get(ing.itemId) || {
-              itemId: ing.itemId,
-              itemName: ing.itemName,
-              deltaQty: 0,
-              unit: ing.inventoryUnit,
-            };
-            cur.deltaQty = Math.round((cur.deltaQty + calc.deductedQty) * 10000) / 10000;
-            consumptionDeltas.set(ing.itemId, cur);
-          }
-        }
-      }
-
-      updatedItems.push({
-        ...item,
-        deductedQuantity: Math.max(alreadyDeducted, item.quantity),
-        historicalUnitCost,
-      });
-    }
-
-    if (consumptionDeltas.size > 0 && isOnline) {
-      const batch = writeBatch(db);
-      for (const delta of consumptionDeltas.values()) {
-        batch.update(doc(db, 'inventory_items', delta.itemId), {
-          currentStock: increment(-delta.deltaQty),
-          updatedAt: nowIso,
-        });
-        const invItem = isAdmin ? inventory.find(i => i.id === delta.itemId) : undefined;
-        const prevStock = invItem ? Number(invItem.currentStock) : 0;
-        const movId = `inv_cons_${order.id}_${delta.itemId}_${Date.now().toString(36)}`;
-        batch.set(
-          doc(db, 'inventory_movements', movId),
-          sanitizeForFirestore({
-            id: movId,
-            itemId: delta.itemId,
-            itemName: delta.itemName,
-            type: 'consumption',
-            quantity: delta.deltaQty,
-            previousStock: prevStock,
-            newStock: isAdmin ? Math.round((prevStock - delta.deltaQty) * 1000) / 1000 : 0,
-            reason: `Consumo automático orden ${order.orderNumber}`,
-            referenceId: order.id,
-            performedBy: getActorName(),
-            createdAt: nowIso,
-          })
-        );
-      }
-      try {
-        await batch.commit();
-      } catch (err) {
-        console.warn('Error aplicando descuento de inventario delta:', err);
-      }
-    }
-
-    return updatedItems;
-  };
-
-  // ------------------------------------------------------------------------
   // ORDER CREATION & LOCAL DRAFT EDITING
   // ------------------------------------------------------------------------
   const recalculateDraft = useCallback(
@@ -1171,12 +1339,25 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const createNewOrder = (serviceType: ServiceType, table?: RestaurantTable): RestaurantOrder => {
     const nowIso = new Date().toISOString();
+    const resolvedTable =
+      serviceType === 'mesa'
+        ? table
+          ? tables.find(t => t.id === table.id) || table
+          : undefined
+        : undefined;
+
+    if (resolvedTable) {
+      delete tableDraftsRef.current[resolvedTable.id];
+      selectedTableIdRef.current = resolvedTable.id;
+      setSelectedTable(resolvedTable);
+    }
+
     const newOrd: RestaurantOrder = recalculateDraft({
       id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      orderNumber: generateOrderNumber(serviceType, orders.length + 1),
+      orderNumber: createDraftOrderNumber(serviceType),
       serviceType,
-      tableId: table?.id,
-      tableName: table?.name,
+      tableId: resolvedTable?.id,
+      tableName: resolvedTable?.name,
       items: [],
       status: 'pending',
       operationalStatus: 'pending_auth',
@@ -1204,9 +1385,53 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     notes?: string
   ) => {
     setCurrentOrder(prev => {
-      if (!prev) return prev;
+      let baseOrder = prev;
+      if (!baseOrder) {
+        const nowIso = new Date().toISOString();
+        const defaultTable =
+          selectedTable ||
+          tables.find(t => t.active && t.status === 'libre') ||
+          tables.find(t => t.active);
+        const fallbackService: ServiceType = defaultTable ? 'mesa' : 'ventana';
+        if (defaultTable && !selectedTable) {
+          selectedTableIdRef.current = defaultTable.id;
+          setSelectedTable(defaultTable);
+        }
+        baseOrder = recalculateDraft({
+          id: `ord_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          orderNumber: createDraftOrderNumber(fallbackService),
+          serviceType: fallbackService,
+          tableId: fallbackService === 'mesa' ? defaultTable?.id : undefined,
+          tableName: fallbackService === 'mesa' ? defaultTable?.name : undefined,
+          items: [],
+          status: 'pending',
+          operationalStatus: 'pending_auth',
+          financialStatus: 'unpaid',
+          paymentStatus: 'unpaid',
+          paidAmount: 0,
+          subtotal: 0,
+          serviceCharge: 0,
+          deliveryFee: 0,
+          discount: 0,
+          total: 0,
+          operationalDate: getCostaRicaDateString(),
+          source: 'pos',
+          createdBy: getActorName(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+
+      if (
+        resolveFinancialStatus(baseOrder) === 'paid' ||
+        baseOrder.status === 'cancelled' ||
+        baseOrder.operationalStatus === 'cancelled'
+      ) {
+        return baseOrder;
+      }
+
       const cleanNotes = notes?.trim() || undefined;
-      const existingIdx = prev.items.findIndex(
+      const existingIdx = baseOrder.items.findIndex(
         it =>
           it.productId === product.id &&
           it.selectedProtein === protein &&
@@ -1215,7 +1440,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       let nextItems: OrderLineItem[];
       if (existingIdx >= 0) {
-        nextItems = prev.items.map((it, idx) =>
+        nextItems = baseOrder.items.map((it, idx) =>
           idx === existingIdx
             ? {
                 ...it,
@@ -1237,16 +1462,23 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           subtotal: product.price,
           deductedQuantity: 0,
         };
-        nextItems = [...prev.items, line];
+        nextItems = [...baseOrder.items, line];
       }
 
-      return recalculateDraft({ ...prev, items: nextItems });
+      return recalculateDraft({ ...baseOrder, items: nextItems });
     });
   };
 
   const updateOrderItemQuantity = (lineItemId: string, delta: number) => {
     setCurrentOrder(prev => {
       if (!prev) return prev;
+      if (
+        resolveFinancialStatus(prev) === 'paid' ||
+        prev.status === 'cancelled' ||
+        prev.operationalStatus === 'cancelled'
+      ) {
+        return prev;
+      }
       const nextItems = prev.items
         .map(it => {
           if (it.id !== lineItemId) return it;
@@ -1262,6 +1494,13 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const removeOrderItem = (lineItemId: string) => {
     setCurrentOrder(prev => {
       if (!prev) return prev;
+      if (
+        resolveFinancialStatus(prev) === 'paid' ||
+        prev.status === 'cancelled' ||
+        prev.operationalStatus === 'cancelled'
+      ) {
+        return prev;
+      }
       const nextItems = prev.items.filter(it => it.id !== lineItemId);
       return recalculateDraft({ ...prev, items: nextItems });
     });
@@ -1274,13 +1513,17 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setOrderDeliveryDetails = (details: DeliveryDetails | undefined) => {
     setCurrentOrder(prev => {
       if (!prev) return prev;
-      return recalculateDraft({ ...prev, deliveryDetails: details });
+      const normalized = details
+        ? normalizeDeliveryDetails(details, restaurantConfig.expressDeliveryFee)
+        : undefined;
+      return recalculateDraft({ ...prev, deliveryDetails: normalized });
     });
   };
 
   const setOrderDiscount = (discount: number, reason?: string) => {
     setCurrentOrder(prev => {
       if (!prev) return prev;
+      if (resolveFinancialStatus(prev) === 'paid') return prev;
       const safeDiscount = Math.max(0, Number(discount) || 0);
       return recalculateDraft({
         ...prev,
@@ -1291,34 +1534,100 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // ------------------------------------------------------------------------
-  // SAVE ORDER & AUTHORIZE TO KITCHEN (KDS)
+  // HISTORICAL SEQUENCE SEED HELPER (FOR ATOMIC /counters/orders BOOTSTRAP)
   // ------------------------------------------------------------------------
-  const saveActiveOrder = async (options?: {
-    authorizeToKitchen?: boolean;
-  }): Promise<{ success: boolean; order?: RestaurantOrder; error?: string }> => {
+  const collectHistoricalOrderNumbers = async (): Promise<string[]> => {
+    const nums = orders.map(o => o.orderNumber);
+    if (historicalMaxSeqRef.current === 0 && isOnline) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(250))
+        );
+        snap.docs.forEach(d => {
+          const ordNum = (d.data() as RestaurantOrder).orderNumber;
+          if (ordNum) {
+            nums.push(ordNum);
+            const seq = extractSequenceFromOrderNumber(ordNum);
+            if (seq > historicalMaxSeqRef.current) {
+              historicalMaxSeqRef.current = seq;
+            }
+          }
+        });
+      } catch {
+        // Fallback safely to in-memory orders
+      }
+    }
+    return nums;
+  };
+
+  // ------------------------------------------------------------------------
+  // SAVE ORDER (ATOMIC TRANSACTION: COUNTER + TABLE LOCK + DELTA INVENTORY)
+  // ------------------------------------------------------------------------
+  const saveActiveOrder = async (): Promise<{
+    success: boolean;
+    order?: RestaurantOrder;
+    error?: string;
+  }> => {
     if (!currentOrder) return { success: false, error: 'No hay una orden activa.' };
     if (currentOrder.items.length === 0) {
       return { success: false, error: 'Debe agregar al menos un producto a la orden.' };
     }
+    if (currentOrder.status === 'cancelled' || currentOrder.operationalStatus === 'cancelled') {
+      return { success: false, error: 'No se puede modificar una orden anulada.' };
+    }
+    if (resolveFinancialStatus(currentOrder) === 'paid') {
+      return {
+        success: false,
+        error: 'Esta orden ya fue pagada. Puede marcarla entregada o reimprimir su comanda.',
+      };
+    }
 
-    if (currentOrder.serviceType === 'expres' && currentOrder.deliveryDetails) {
-      if (!currentOrder.deliveryDetails.withinCoverageRadius) {
+    if (currentOrder.serviceType === 'mesa' && !currentOrder.tableId) {
+      return { success: false, error: 'Seleccione una mesa válida antes de guardar la comanda.' };
+    }
+
+    let normalizedDelivery = currentOrder.deliveryDetails;
+    if (currentOrder.serviceType === 'expres') {
+      if (!restaurantConfig.expressEnabled) {
         return {
           success: false,
-          error: 'El pedido exprés requiere confirmación de cobertura dentro del radio de 1 km en La Uruca.',
+          error: 'El servicio Exprés se encuentra deshabilitado en la configuración actual.',
         };
+      }
+      if (
+        restaurantConfig.expressMinOrder > 0 &&
+        currentOrder.subtotal < restaurantConfig.expressMinOrder
+      ) {
+        return {
+          success: false,
+          error: `El monto mínimo para pedidos Exprés es de ₡${restaurantConfig.expressMinOrder}.`,
+        };
+      }
+      if (currentOrder.deliveryDetails) {
+        if (!isDeliveryWithinCoverage(currentOrder.deliveryDetails)) {
+          return {
+            success: false,
+            error: `El pedido exprés requiere confirmación de cobertura dentro del radio de ${restaurantConfig.expressMaxRadiusKm} km en La Uruca.`,
+          };
+        }
+        normalizedDelivery = normalizeDeliveryDetails(
+          currentOrder.deliveryDetails,
+          restaurantConfig.expressDeliveryFee
+        );
       }
     }
 
-    const authorizeNow = options?.authorizeToKitchen ?? true;
     const nowIso = new Date().toISOString();
-    const existingOrder = orders.find(o => o.id === currentOrder.id);
+    const existingLocal = orders.find(o => o.id === currentOrder.id);
     const currentOpStatus = resolveOperationalStatus(currentOrder);
     const nextOpStatus: OperationalOrderStatus =
-      authorizeNow && currentOpStatus === 'pending_auth' ? 'authorized' : currentOpStatus;
+      currentOpStatus === 'pending_auth' || currentOpStatus === 'draft'
+        ? 'authorized'
+        : currentOpStatus;
 
-    let orderToSave: RestaurantOrder = recalculateDraft({
+    const baseOrder: RestaurantOrder = recalculateDraft({
       ...currentOrder,
+      deliveryDetails: normalizedDelivery,
       operationalStatus: nextOpStatus,
       financialStatus: resolveFinancialStatus(currentOrder),
       status: toLegacyOrderStatus(nextOpStatus, resolveFinancialStatus(currentOrder)),
@@ -1332,195 +1641,371 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         {
           timestamp: nowIso,
           user: getActorName(),
-          action: existingOrder ? 'Orden actualizada' : 'Orden creada y enviada',
+          action: existingLocal ? 'Comanda actualizada' : 'Comanda guardada en POS',
         },
       ],
     });
 
-    // Trigger delta inventory deduction if configured for kitchen authorization
-    if (
-      authorizeNow &&
-      restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth' &&
-      isOnline
-    ) {
-      const updatedItems = await deductInventoryDeltaForOrder(orderToSave);
-      orderToSave = {
-        ...orderToSave,
-        items: updatedItems,
-        inventoryDeducted: true,
-        inventoryDeductedAt: nowIso,
+    if (!isOnline) {
+      const offlineOrder: RestaurantOrder = {
+        ...baseOrder,
+        orderNumber: isPendingOrderNumber(baseOrder.orderNumber)
+          ? `${baseOrder.serviceType === 'mesa' ? 'M' : baseOrder.serviceType === 'ventana' ? 'V' : 'E'}-OFF-${Date.now().toString(36).slice(-4).toUpperCase()}`
+          : baseOrder.orderNumber,
       };
+      await saveOfflineOrder(offlineOrder, currentUser?.uid);
+      setPendingOfflineCount(await getOfflinePendingCount());
+      setOrders(prev => [offlineOrder, ...prev.filter(o => o.id !== offlineOrder.id)]);
+      if (offlineOrder.tableId) {
+        delete tableDraftsRef.current[offlineOrder.tableId];
+      }
+      setCurrentOrder(offlineOrder);
+      return { success: true, order: offlineOrder };
     }
 
-    if (!isOnline) {
-      await saveOfflineOrder(orderToSave, currentUser?.uid);
-      setPendingOfflineCount(await getOfflinePendingCount());
-      setOrders(prev => [orderToSave, ...prev.filter(o => o.id !== orderToSave.id)]);
-      setCurrentOrder(orderToSave);
-      return { success: true, order: orderToSave };
-    }
+    const historicalOrderNumbers = await collectHistoricalOrderNumbers();
 
     try {
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'orders', orderToSave.id), sanitizeForFirestore(orderToSave), {
-        merge: true,
+      let committedOrder: RestaurantOrder = baseOrder;
+
+      await runTransaction(db, async tx => {
+        const orderRef = doc(db, 'orders', baseOrder.id);
+        const counterRef = doc(db, 'counters', 'orders');
+        const tableRef =
+          baseOrder.serviceType === 'mesa' && baseOrder.tableId
+            ? doc(db, 'tables', baseOrder.tableId)
+            : null;
+
+        const [orderSnap, counterSnap, tableSnap] = await Promise.all([
+          tx.get(orderRef),
+          tx.get(counterRef),
+          tableRef ? tx.get(tableRef) : Promise.resolve(null),
+        ]);
+
+        let otherOrderSnap = null;
+        if (tableSnap?.exists()) {
+          const liveTable = tableSnap.data() as RestaurantTable;
+          if (liveTable.currentOrderId && liveTable.currentOrderId !== baseOrder.id) {
+            otherOrderSnap = await tx.get(doc(db, 'orders', liveTable.currentOrderId));
+          }
+        }
+
+        // Prevent two devices from opening incompatible accounts on the same table
+        if (tableRef) {
+          const liveTable = tableSnap?.exists()
+            ? ({ id: tableSnap.id, ...tableSnap.data() } as RestaurantTable)
+            : null;
+          const existingTableOrder = otherOrderSnap?.exists()
+            ? ({ id: otherOrderSnap.id, ...otherOrderSnap.data() } as RestaurantOrder)
+            : null;
+          const tableGuard = evaluateTableAssignment({
+            liveTable,
+            incomingOrderId: baseOrder.id,
+            existingTableOrder,
+          });
+          if (!tableGuard.ok) {
+            throw new Error(tableGuard.error || 'Conflicto de mesa en otro dispositivo.');
+          }
+        }
+
+        const liveOrder = orderSnap.exists()
+          ? ({ id: orderSnap.id, ...orderSnap.data() } as RestaurantOrder)
+          : null;
+
+        if (liveOrder) {
+          if (liveOrder.status === 'cancelled' || liveOrder.operationalStatus === 'cancelled') {
+            throw new Error('Esta comanda fue anulada en otro dispositivo.');
+          }
+          if (resolveFinancialStatus(liveOrder) === 'paid') {
+            throw new Error('Esta comanda ya fue pagada en otro dispositivo.');
+          }
+        }
+
+        // Allocate strictly monotonic persistent order number if new or draft placeholder
+        let resolvedOrderNumber = liveOrder?.orderNumber || baseOrder.orderNumber;
+        if (!orderSnap.exists() || isPendingOrderNumber(resolvedOrderNumber)) {
+          const liveCounterSeq = counterSnap.exists()
+            ? Number((counterSnap.data() as OrderCounter).lastSequence || 0)
+            : 0;
+          const { nextSequence, historicalMax } = computeNextOrderSequence(
+            Math.max(liveCounterSeq, historicalMaxSeqRef.current),
+            historicalOrderNumbers
+          );
+          resolvedOrderNumber = generateOrderNumber(baseOrder.serviceType, nextSequence);
+          historicalMaxSeqRef.current = Math.max(historicalMaxSeqRef.current, nextSequence);
+
+          if (counterSnap.exists()) {
+            tx.update(counterRef, {
+              lastSequence: nextSequence,
+              updatedAt: nowIso,
+            });
+          } else {
+            tx.set(counterRef, {
+              id: 'orders',
+              lastSequence: nextSequence,
+              updatedAt: nowIso,
+              initializedFromHistoricalMax: Math.max(historicalMax, historicalMaxSeqRef.current - 1),
+            });
+          }
+        }
+
+        // Preserve any already-deducted quantities recorded on liveOrder to prevent duplicate inventory deductions
+        const mergedItems: OrderLineItem[] = baseOrder.items.map(item => {
+          const liveLine = liveOrder?.items?.find(li => li.id === item.id);
+          const alreadyDeducted = Math.max(
+            Number(item.deductedQuantity || 0),
+            Number(liveLine?.deductedQuantity || 0)
+          );
+          return {
+            ...item,
+            deductedQuantity: alreadyDeducted,
+          };
+        });
+
+        let finalItems = mergedItems;
+        let inventoryDeducted = Boolean(liveOrder?.inventoryDeducted || baseOrder.inventoryDeducted);
+        let inventoryDeductedAt = liveOrder?.inventoryDeductedAt || baseOrder.inventoryDeductedAt;
+
+        // Atomic delta inventory deduction on POS save (independent of KDS; zero duplicate deduction)
+        if (restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth') {
+          const plan = computeOrderInventoryDeductionPlan({
+            items: mergedItems,
+            isAdmin,
+            recipes,
+            recipeFormulas,
+            inventory,
+          });
+          if (plan.deltas.length > 0) {
+            const qtySignature = plan.updatedItems
+              .map((i: OrderLineItem) => `${i.deductedQuantity || 0}`)
+              .join('_')
+              .slice(0, 24);
+            for (const d of plan.deltas) {
+              tx.update(doc(db, 'inventory_items', d.itemId), {
+                currentStock: increment(-d.deltaQty),
+                updatedAt: nowIso,
+              });
+              const movId = buildDeterministicInventoryMovementId(
+                baseOrder.id,
+                d.itemId,
+                `save_${qtySignature}`
+              );
+              tx.set(
+                doc(db, 'inventory_movements', movId),
+                sanitizeForFirestore({
+                  id: movId,
+                  itemId: d.itemId,
+                  itemName: d.itemName,
+                  type: 'consumption',
+                  quantity: d.deltaQty,
+                  previousStock: d.previousStock,
+                  newStock: d.newStock,
+                  reason: `Consumo automático orden ${resolvedOrderNumber}`,
+                  referenceId: baseOrder.id,
+                  performedBy: getActorName(),
+                  createdAt: nowIso,
+                })
+              );
+            }
+            finalItems = plan.updatedItems;
+            inventoryDeducted = true;
+            inventoryDeductedAt = inventoryDeductedAt || nowIso;
+          }
+        }
+
+        const livePaid = Number(liveOrder?.paidAmount ?? baseOrder.paidAmount ?? 0);
+        const liveFin = resolveFinancialStatus({
+          ...baseOrder,
+          paidAmount: livePaid,
+          financialStatus: liveOrder?.financialStatus ?? baseOrder.financialStatus,
+          paymentStatus: liveOrder?.paymentStatus ?? baseOrder.paymentStatus,
+        });
+
+        committedOrder = {
+          ...baseOrder,
+          orderNumber: resolvedOrderNumber,
+          items: finalItems,
+          paidAmount: livePaid,
+          financialStatus: liveFin,
+          paymentStatus: toLegacyPaymentStatus(liveFin),
+          status: toLegacyOrderStatus(nextOpStatus, liveFin),
+          inventoryDeducted,
+          inventoryDeductedAt,
+          updatedAt: nowIso,
+        };
+
+        if (orderSnap.exists()) {
+          tx.update(
+            orderRef,
+            sanitizeForFirestore({
+              orderNumber: committedOrder.orderNumber,
+              tableId: committedOrder.tableId,
+              tableName: committedOrder.tableName,
+              items: committedOrder.items,
+              observations: committedOrder.observations,
+              subtotal: committedOrder.subtotal,
+              serviceCharge: committedOrder.serviceCharge,
+              deliveryFee: committedOrder.deliveryFee,
+              discount: committedOrder.discount,
+              total: committedOrder.total,
+              status: committedOrder.status,
+              operationalStatus: committedOrder.operationalStatus,
+              financialStatus: committedOrder.financialStatus,
+              paymentStatus: committedOrder.paymentStatus,
+              authorizedAt: committedOrder.authorizedAt,
+              deliveryDetails: committedOrder.deliveryDetails,
+              inventoryDeducted: committedOrder.inventoryDeducted,
+              inventoryDeductedAt: committedOrder.inventoryDeductedAt,
+              changeHistory: committedOrder.changeHistory,
+              updatedAt: nowIso,
+            })
+          );
+        } else {
+          tx.set(orderRef, sanitizeForFirestore(committedOrder));
+        }
+
+        if (tableRef && tableSnap?.exists()) {
+          const liveTable = tableSnap.data() as RestaurantTable;
+          const release = shouldReleaseTableForOrder(committedOrder);
+          const nextTableStatus = release
+            ? 'libre'
+            : liveTable.status === 'pendiente_pago' && liveFin !== 'paid'
+              ? 'pendiente_pago'
+              : 'activa';
+          tx.update(tableRef, {
+            status: nextTableStatus,
+            currentOrderId: release ? null : committedOrder.id,
+            updatedAt: nowIso,
+          });
+        }
       });
 
-      if (nextOpStatus !== 'pending_auth' && nextOpStatus !== 'cancelled') {
-        const projection = buildKitchenProjection(orderToSave, nextOpStatus);
-        batch.set(doc(db, 'kitchen_orders', orderToSave.id), sanitizeForFirestore(projection), {
-          merge: true,
-        });
+      if (committedOrder.tableId) {
+        delete tableDraftsRef.current[committedOrder.tableId];
       }
-
-      if (orderToSave.serviceType === 'mesa' && orderToSave.tableId) {
-        batch.update(doc(db, 'tables', orderToSave.tableId), {
-          status:
-            orderToSave.financialStatus === 'paid' && nextOpStatus === 'delivered'
-              ? 'libre'
-              : 'activa',
-          currentOrderId:
-            orderToSave.financialStatus === 'paid' && nextOpStatus === 'delivered'
-              ? null
-              : orderToSave.id,
-          updatedAt: nowIso,
-        });
-      }
-
-      await batch.commit();
-      setCurrentOrder(orderToSave);
-      return { success: true, order: orderToSave };
+      setCurrentOrder(committedOrder);
+      return { success: true, order: committedOrder };
     } catch (error: any) {
-      handleFirestoreError(error, OperationType.WRITE, `orders/${orderToSave.id}`);
-      return { success: false, error: 'Error guardando la orden en Firestore.' };
+      handleFirestoreError(error, OperationType.WRITE, `orders/${baseOrder.id}`);
+      return {
+        success: false,
+        error: error?.message || 'Error guardando la orden en Firestore.',
+      };
     }
   };
 
-  const authorizeOrderToKitchen = async (
+  const markOrderDelivered = async (
     orderId: string
   ): Promise<{ success: boolean; error?: string }> => {
-    const target = orders.find(o => o.id === orderId);
-    if (!target) return { success: false, error: 'Orden no encontrada.' };
-
     const nowIso = new Date().toISOString();
-    let updatedItems = target.items;
-    if (restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth') {
-      updatedItems = await deductInventoryDeltaForOrder(target);
-    }
 
-    const updatedOrder: RestaurantOrder = {
-      ...target,
-      items: updatedItems,
-      operationalStatus: 'authorized',
-      status: 'in_kitchen',
-      authorizedAt: nowIso,
-      inventoryDeducted:
-        restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth'
-          ? true
-          : target.inventoryDeducted,
-      inventoryDeductedAt:
-        restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth'
-          ? nowIso
-          : target.inventoryDeductedAt,
-      updatedAt: nowIso,
-    };
+    try {
+      let updatedLocalPatch: Partial<RestaurantOrder> | null = null;
 
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'orders', orderId), sanitizeForFirestore(updatedOrder), { merge: true });
-    batch.set(
-      doc(db, 'kitchen_orders', orderId),
-      sanitizeForFirestore(buildKitchenProjection(updatedOrder, 'authorized')),
-      { merge: true }
-    );
-    await batch.commit();
+      await runTransaction(db, async tx => {
+        const orderRef = doc(db, 'orders', orderId);
+        const orderSnap = await tx.get(orderRef);
+        if (!orderSnap.exists()) {
+          throw new Error('La comanda no existe en Firestore.');
+        }
 
-    return { success: true };
-  };
+        const liveOrder = { id: orderSnap.id, ...orderSnap.data() } as RestaurantOrder;
+        const currentOp = resolveOperationalStatus(liveOrder);
+        const transition = canTransitionOperationalStatus(currentOp, 'delivered', role || '');
+        if (!transition.allowed) {
+          throw new Error(transition.reason || 'Transición operativa no permitida.');
+        }
 
-  const updateKitchenOrderStatus = async (
-    orderId: string,
-    nextStatus: 'in_preparation' | 'ready'
-  ) => {
-    const nowIso = new Date().toISOString();
-    const kitchenPatch: Record<string, any> = {
-      operationalStatus: nextStatus,
-      updatedAt: nowIso,
-    };
-    if (nextStatus === 'in_preparation') kitchenPatch.startedAt = nowIso;
-    if (nextStatus === 'ready') kitchenPatch.readyAt = nowIso;
+        const tableRef =
+          liveOrder.serviceType === 'mesa' && liveOrder.tableId
+            ? doc(db, 'tables', liveOrder.tableId)
+            : null;
+        const tableSnap = tableRef ? await tx.get(tableRef) : null;
 
-    // Cocina ONLY writes to /kitchen_orders/{orderId} (strictly isolated from /orders)
-    if (isCocina) {
-      await updateDoc(doc(db, 'kitchen_orders', orderId), sanitizeForFirestore(kitchenPatch));
-      return;
-    }
+        const finStatus = resolveFinancialStatus(liveOrder);
+        const nextLegacyStatus = toLegacyOrderStatus('delivered', finStatus);
+        const nextHistory = [
+          ...(liveOrder.changeHistory || []),
+          {
+            timestamp: nowIso,
+            user: getActorName(),
+            action: 'Orden marcada como entregada',
+          },
+        ];
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'kitchen_orders', orderId), sanitizeForFirestore(kitchenPatch));
-    batch.update(
-      doc(db, 'orders', orderId),
-      sanitizeForFirestore({
-        operationalStatus: nextStatus,
-        status: nextStatus === 'ready' ? 'served' : 'in_kitchen',
-        ...(nextStatus === 'in_preparation' ? { startedAt: nowIso } : { readyAt: nowIso }),
-        updatedAt: nowIso,
-      })
-    );
-    await batch.commit();
-  };
+        // Strictly update only allowlisted operational fields (works for both unpaid & paid orders in firestore.rules)
+        tx.update(
+          orderRef,
+          sanitizeForFirestore({
+            operationalStatus: 'delivered',
+            status: nextLegacyStatus,
+            deliveredAt: nowIso,
+            updatedAt: nowIso,
+            changeHistory: nextHistory,
+          })
+        );
 
-  const markOrderDelivered = async (orderId: string) => {
-    const target = orders.find(o => o.id === orderId);
-    if (!target) return;
-    const nowIso = new Date().toISOString();
-    const finStatus = resolveFinancialStatus(target);
+        // Release table ONLY if order is ALSO fully paid AND table still points to this exact order
+        if (tableRef && tableSnap?.exists() && finStatus === 'paid') {
+          const liveTable = tableSnap.data() as RestaurantTable;
+          if (!liveTable.currentOrderId || liveTable.currentOrderId === orderId) {
+            tx.update(tableRef, {
+              status: 'libre',
+              currentOrderId: null,
+              updatedAt: nowIso,
+            });
+          }
+        }
 
-    const batch = writeBatch(db);
-    batch.update(
-      doc(db, 'orders', orderId),
-      sanitizeForFirestore({
-        operationalStatus: 'delivered',
-        status: finStatus === 'paid' ? 'completed' : 'served',
-        deliveredAt: nowIso,
-        updatedAt: nowIso,
-      })
-    );
-    batch.set(
-      doc(db, 'kitchen_orders', orderId),
-      sanitizeForFirestore({
-        operationalStatus: 'delivered',
-        updatedAt: nowIso,
-      }),
-      { merge: true }
-    );
-
-    if (target.serviceType === 'mesa' && target.tableId && finStatus === 'paid') {
-      batch.update(doc(db, 'tables', target.tableId), {
-        status: 'libre',
-        currentOrderId: null,
-        updatedAt: nowIso,
+        updatedLocalPatch = {
+          operationalStatus: 'delivered',
+          status: nextLegacyStatus,
+          deliveredAt: nowIso,
+          updatedAt: nowIso,
+          changeHistory: nextHistory,
+        };
       });
-    }
 
-    await batch.commit();
+      if (updatedLocalPatch) {
+        setCurrentOrder(prev =>
+          prev && prev.id === orderId ? { ...prev, ...updatedLocalPatch } : prev
+        );
+      }
+
+      return { success: true };
+    } catch (error: any) {
+      handleFirestoreError(error, OperationType.UPDATE, `orders/${orderId}`);
+      return {
+        success: false,
+        error: error?.message || 'No se pudo marcar la comanda como entregada.',
+      };
+    }
   };
 
   const updateOrderStatus = async (orderId: string, status: OrderStatus) => {
-    if (status === 'in_kitchen') {
-      await authorizeOrderToKitchen(orderId);
-      return;
-    }
-    if (status === 'served') {
-      await updateKitchenOrderStatus(orderId, 'ready');
-      return;
-    }
-    if (status === 'completed') {
+    if (status === 'completed' || status === 'served') {
       await markOrderDelivered(orderId);
       return;
     }
+    const target = orders.find(o => o.id === orderId);
+    const currentOp = target ? resolveOperationalStatus(target) : 'pending_auth';
+    const mappedOp: OperationalOrderStatus =
+      status === 'in_kitchen'
+        ? 'authorized'
+        : status === 'cancelled'
+          ? 'cancelled'
+          : 'pending_auth';
+
+    const transition = canTransitionOperationalStatus(currentOp, mappedOp, role || '');
+    if (!transition.allowed) {
+      throw new Error(transition.reason || 'Transición de estado no permitida.');
+    }
+
+    const nowIso = new Date().toISOString();
     await updateDoc(doc(db, 'orders', orderId), {
       status,
-      updatedAt: new Date().toISOString(),
+      operationalStatus: mappedOp,
+      updatedAt: nowIso,
     });
   };
 
@@ -1557,11 +2042,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       tableName: targetTable.name,
       updatedAt: nowIso,
     });
-    batch.set(
-      doc(db, 'kitchen_orders', order.id),
-      { tableName: targetTable.name, updatedAt: nowIso },
-      { merge: true }
-    );
     await batch.commit();
     return { success: true };
   };
@@ -1591,11 +2071,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const batch = writeBatch(db);
     batch.set(doc(db, 'orders', target.id), sanitizeForFirestore(recalculated), { merge: true });
-    batch.set(
-      doc(db, 'kitchen_orders', target.id),
-      sanitizeForFirestore(buildKitchenProjection(recalculated, resolveOperationalStatus(recalculated))),
-      { merge: true }
-    );
     batch.update(doc(db, 'orders', source.id), {
       status: 'cancelled',
       operationalStatus: 'cancelled',
@@ -1604,11 +2079,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cancelledBy: getActorName(),
       updatedAt: nowIso,
     });
-    batch.set(
-      doc(db, 'kitchen_orders', source.id),
-      { operationalStatus: 'cancelled', updatedAt: nowIso },
-      { merge: true }
-    );
     if (source.tableId) {
       batch.update(doc(db, 'tables', source.tableId), {
         status: 'libre',
@@ -1707,7 +2177,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const nowIso = new Date().toISOString();
     const wasPaid = resolveFinancialStatus(order) === 'paid' || (order.paidAmount || 0) > 0;
 
-    // 1. Update order & kitchen projection & free table
+    // 1. Update order & free table
     const batch = writeBatch(db);
     batch.update(
       doc(db, 'orders', orderId),
@@ -1722,11 +2192,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cancelledBy: getActorName(),
         updatedAt: nowIso,
       })
-    );
-    batch.set(
-      doc(db, 'kitchen_orders', orderId),
-      { operationalStatus: 'cancelled', updatedAt: nowIso },
-      { merge: true }
     );
     if (order.tableId) {
       batch.update(doc(db, 'tables', order.tableId), {
@@ -1860,37 +2325,156 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // ------------------------------------------------------------------------
-  // PERSISTENT PAYMENTS (SINGLE / MIXED / PARTIAL) + EXPLICIT REGISTER CHECK
+  // PERSISTENT PAYMENTS (IDEMPOTENT, TRANSACTIONAL & CONNECTION-SAFE)
   // ------------------------------------------------------------------------
+  const verifyPaymentAttempt = async (
+    orderId: string,
+    expectedPaymentIds: string[]
+  ): Promise<PaymentVerificationResult> => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        outcome: 'unreachable',
+        message: 'Sin conexión a internet. Reconecte para verificar el estado del cobro en Firestore.',
+      };
+    }
+
+    try {
+      const [orderSnap, ...paySnaps] = await Promise.all([
+        getDoc(doc(db, 'orders', orderId)),
+        ...expectedPaymentIds.map(id => getDoc(doc(db, 'payments', id))),
+      ]);
+
+      const foundPayments: PaymentRecord[] = [];
+      for (const snap of paySnaps) {
+        if (snap.exists()) {
+          foundPayments.push({ id: snap.id, ...snap.data() } as PaymentRecord);
+        }
+      }
+
+      const liveOrder = orderSnap.exists()
+        ? ({ id: orderSnap.id, ...orderSnap.data() } as RestaurantOrder)
+        : undefined;
+
+      if (expectedPaymentIds.length > 0 && foundPayments.length === expectedPaymentIds.length) {
+        if (liveOrder && currentOrder?.id === liveOrder.id) {
+          setCurrentOrder(liveOrder);
+        }
+        return {
+          outcome: 'confirmed',
+          payments: foundPayments,
+          order: liveOrder,
+          message: 'El servidor confirmó que el cobro ya fue registrado correctamente.',
+        };
+      }
+
+      if (liveOrder && resolveFinancialStatus(liveOrder) === 'paid') {
+        if (currentOrder?.id === liveOrder.id) {
+          setCurrentOrder(liveOrder);
+        }
+        return {
+          outcome: 'already_paid',
+          order: liveOrder,
+          payments: foundPayments,
+          message: 'Esta orden ya figura como pagada en el servidor. No se requiere volver a cobrar.',
+        };
+      }
+
+      return {
+        outcome: 'not_found',
+        order: liveOrder,
+        message:
+          'Confirmado en servidor: el cobro NO se registró. Puede reintentar de forma segura con la misma clave idempotente.',
+      };
+    } catch (err: any) {
+      return {
+        outcome: 'unreachable',
+        message:
+          err?.message || 'No se pudo consultar Firestore. Mantenga el estado pendiente hasta recuperar conexión.',
+      };
+    }
+  };
+
   const recordOrderPayment = async (
     orderId: string,
-    entries: PaymentEntryInput[]
+    entries: PaymentEntryInput[],
+    options?: { attemptKey?: string }
   ): Promise<{
     success: boolean;
+    status: PaymentSubmissionStatus;
+    attemptKey?: string;
+    expectedPaymentIds?: string[];
     change?: number;
     payments?: PaymentRecord[];
+    order?: RestaurantOrder;
+    isFullyPaid?: boolean;
     error?: string;
   }> => {
     if (!hasOpenCashRegister || !activeCashRegister) {
       return {
         success: false,
+        status: 'rejected',
         error: 'La caja está cerrada. Debe abrir un turno de caja antes de registrar cobros.',
       };
     }
 
-    const order = orders.find(o => o.id === orderId) || (currentOrder?.id === orderId ? currentOrder : null);
-    if (!order) return { success: false, error: 'Orden no encontrada.' };
-    if (order.status === 'cancelled') {
-      return { success: false, error: 'No se puede cobrar una orden anulada.' };
+    if (inFlightPaymentsRef.current.has(orderId)) {
+      return {
+        success: false,
+        status: 'rejected',
+        error: 'Ya hay un cobro en proceso para esta orden. Espere confirmación del servidor.',
+      };
+    }
+
+    const order =
+      orders.find(o => o.id === orderId) || (currentOrder?.id === orderId ? currentOrder : null);
+    if (!order) {
+      return { success: false, status: 'rejected', error: 'Orden no encontrada.' };
+    }
+    if (!order.items || order.items.length === 0) {
+      return { success: false, status: 'rejected', error: 'La orden no tiene productos.' };
+    }
+    if (order.status === 'cancelled' || order.operationalStatus === 'cancelled') {
+      return { success: false, status: 'rejected', error: 'No se puede cobrar una orden anulada.' };
     }
 
     const currentFin = resolveFinancialStatus(order);
     if (currentFin === 'paid') {
-      return { success: false, error: 'Esta orden ya fue cobrada en su totalidad.' };
+      return {
+        success: false,
+        status: 'rejected',
+        error: 'Esta orden ya fue cobrada en su totalidad.',
+      };
+    }
+
+    if (order.serviceType === 'mesa' && !order.tableId) {
+      return {
+        success: false,
+        status: 'rejected',
+        error: 'La orden de mesa no tiene una mesa válida asignada.',
+      };
+    }
+
+    let normalizedDelivery = order.deliveryDetails;
+    if (order.serviceType === 'expres' && order.deliveryDetails) {
+      if (!isDeliveryWithinCoverage(order.deliveryDetails)) {
+        return {
+          success: false,
+          status: 'rejected',
+          error: `El pedido exprés requiere confirmación de cobertura dentro del radio de ${restaurantConfig.expressMaxRadiusKm} km.`,
+        };
+      }
+      normalizedDelivery = normalizeDeliveryDetails(
+        order.deliveryDetails,
+        restaurantConfig.expressDeliveryFee
+      );
     }
 
     if (!entries || entries.length === 0) {
-      return { success: false, error: 'Debe especificar al menos un método de pago.' };
+      return {
+        success: false,
+        status: 'rejected',
+        error: 'Debe especificar al menos un método de pago.',
+      };
     }
 
     const alreadyPaid = Number(order.paidAmount || 0);
@@ -1902,16 +2486,24 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     for (const entry of entries) {
       const amt = Math.round(Number(entry.amount) || 0);
       if (amt <= 0) {
-        return { success: false, error: 'Todos los montos de pago deben ser mayores a ₡0.' };
+        return {
+          success: false,
+          status: 'rejected',
+          error: 'Todos los montos de pago deben ser mayores a ₡0.',
+        };
       }
       if (entry.method === 'sinpe' && entry.sinpeReference?.trim()) {
         const cleanRef = entry.sinpeReference.trim().toLowerCase();
         const duplicate = payments.find(
-          p => p.status === 'confirmed' && p.sinpeReference?.trim().toLowerCase() === cleanRef
+          p =>
+            p.status === 'confirmed' &&
+            p.sinpeReference?.trim().toLowerCase() === cleanRef &&
+            p.orderId !== orderId
         );
         if (duplicate) {
           return {
             success: false,
+            status: 'rejected',
             error: `El comprobante SINPE "${entry.sinpeReference.trim()}" ya fue registrado en la orden ${duplicate.orderNumber}.`,
           };
         }
@@ -1920,6 +2512,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (entry.receivedCash < amt) {
           return {
             success: false,
+            status: 'rejected',
             error: 'El efectivo recibido es menor al monto a aplicar en efectivo.',
           };
         }
@@ -1931,22 +2524,22 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (totalApplied > remainingDue) {
       return {
         success: false,
+        status: 'rejected',
         error: `El monto total aplicado (₡${totalApplied}) supera el saldo pendiente (₡${remainingDue}).`,
       };
     }
 
     const nowIso = new Date().toISOString();
-    const newPaidTotal = alreadyPaid + totalApplied;
-    const isNowFullyPaid = newPaidTotal >= order.total;
-    const nextFinStatus: FinancialOrderStatus = isNowFullyPaid ? 'paid' : 'partially_paid';
-
     const usedMethods = new Set<string>(entries.map(e => e.method));
     const priorPayments = payments.filter(p => p.orderId === orderId && p.status === 'confirmed');
     priorPayments.forEach(p => usedMethods.add(p.method));
     const finalPaymentMethod: PaymentMethod =
       usedMethods.size > 1 ? 'mixto' : (entries[0].method as PaymentMethod);
 
-    const attemptKey = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const attemptKey =
+      options?.attemptKey?.trim() ||
+      `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
     const createdPayments: PaymentRecord[] = entries.map((e, idx) => {
       const idempKey = buildDeterministicPaymentId(orderId, attemptKey, idx, e.method);
       return {
@@ -1971,47 +2564,72 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     });
 
-    if (!isOnline) {
-      await saveOfflineMutation({
-        id: `mut_pay_${orderId}_${attemptKey}`,
-        collection: 'orders',
-        docId: orderId,
-        type: 'payment_transaction',
-        payload: {
-          orderId,
-          registerId: activeCashRegister.id,
-          payments: createdPayments,
-          finalPaymentMethod,
-          nextFinStatus,
-          newPaidTotal,
-        },
-        userId: currentUser?.uid,
-        requiresReconciliation: true,
-        createdAt: nowIso,
-      });
-      setPendingOfflineCount(await getOfflinePendingCount());
+    const expectedPaymentIds = createdPayments.map(p => p.id);
+
+    // NEVER claim a payment is confirmed when offline — require server verification first
+    if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       return {
-        success: true,
-        change: totalChange,
-        payments: createdPayments,
+        success: false,
+        status: 'pending_verification',
+        attemptKey,
+        expectedPaymentIds,
+        error:
+          'Sin conexión a internet. El cobro NO fue confirmado por Firestore. Restablezca la conexión y verifique el estado antes de reintentar.',
       };
     }
 
+    inFlightPaymentsRef.current.add(orderId);
+    const historicalOrderNumbers = await collectHistoricalOrderNumbers();
+
     try {
-      let txFullyPaid = isNowFullyPaid;
+      let txFullyPaid = false;
+      let committedOrder: RestaurantOrder = order;
+      let committedPayments: PaymentRecord[] = createdPayments;
 
       await runTransaction(db, async tx => {
         const orderRef = doc(db, 'orders', orderId);
         const regRef = doc(db, 'cash_registers', activeCashRegister.id);
+        const counterRef = doc(db, 'counters', 'orders');
+        const tableRef =
+          order.serviceType === 'mesa' && order.tableId ? doc(db, 'tables', order.tableId) : null;
         const payRefs = createdPayments.map(p => doc(db, 'payments', p.id));
 
-        const [orderSnap, regSnap, ...paySnaps] = await Promise.all([
+        const [orderSnap, regSnap, counterSnap, tableSnap, ...paySnaps] = await Promise.all([
           tx.get(orderRef),
           tx.get(regRef),
+          tx.get(counterRef),
+          tableRef ? tx.get(tableRef) : Promise.resolve(null),
           ...payRefs.map(ref => tx.get(ref)),
         ]);
 
-        const liveOrder = orderSnap.exists() ? (orderSnap.data() as RestaurantOrder) : order;
+        let otherOrderSnap = null;
+        if (tableSnap?.exists()) {
+          const liveTable = tableSnap.data() as RestaurantTable;
+          if (liveTable.currentOrderId && liveTable.currentOrderId !== orderId) {
+            otherOrderSnap = await tx.get(doc(db, 'orders', liveTable.currentOrderId));
+          }
+        }
+
+        // If paying directly without prior save, verify table lock atomically
+        if (!orderSnap.exists() && tableRef) {
+          const tableGuard = evaluateTableAssignment({
+            liveTable: tableSnap?.exists()
+              ? ({ id: tableSnap.id, ...tableSnap.data() } as RestaurantTable)
+              : null,
+            incomingOrderId: orderId,
+            existingTableOrder: otherOrderSnap?.exists()
+              ? ({ id: otherOrderSnap.id, ...otherOrderSnap.data() } as RestaurantOrder)
+              : null,
+          });
+          if (!tableGuard.ok) {
+            throw new Error(tableGuard.error || 'Conflicto de mesa en otro dispositivo.');
+          }
+        }
+
+        const baseLiveOrder: RestaurantOrder = orderSnap.exists()
+          ? ({ id: orderSnap.id, ...orderSnap.data() } as RestaurantOrder)
+          : { ...order, deliveryDetails: normalizedDelivery };
+
         const regData = regSnap.exists() ? (regSnap.data() as CashRegister) : undefined;
         const existingPayIds = new Set<string>();
         paySnaps.forEach((snap, idx) => {
@@ -2019,7 +2637,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
 
         const evaluation = evaluateTransactionalPayment({
-          liveOrder,
+          liveOrder: baseLiveOrder,
           registerStatus: regData?.status,
           existingPaymentIds: existingPayIds,
           incomingPayments: createdPayments,
@@ -2032,10 +2650,45 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         txFullyPaid = evaluation.isNowFullyPaid;
 
         if (evaluation.idempotentReplay || !regData) {
+          committedOrder = baseLiveOrder;
+          committedPayments = paySnaps
+            .filter(s => s.exists())
+            .map(s => ({ id: s.id, ...s.data() }) as PaymentRecord);
           return;
         }
 
-        for (const pay of evaluation.paymentsToWrite) {
+        // Allocate atomic persistent order number if paying an unsaved/draft order directly
+        let resolvedOrderNumber = baseLiveOrder.orderNumber;
+        if (!orderSnap.exists() || isPendingOrderNumber(resolvedOrderNumber)) {
+          const liveCounterSeq = counterSnap.exists()
+            ? Number((counterSnap.data() as OrderCounter).lastSequence || 0)
+            : 0;
+          const { nextSequence, historicalMax } = computeNextOrderSequence(
+            Math.max(liveCounterSeq, historicalMaxSeqRef.current),
+            historicalOrderNumbers
+          );
+          resolvedOrderNumber = generateOrderNumber(baseLiveOrder.serviceType, nextSequence);
+          historicalMaxSeqRef.current = Math.max(historicalMaxSeqRef.current, nextSequence);
+
+          if (counterSnap.exists()) {
+            tx.update(counterRef, { lastSequence: nextSequence, updatedAt: nowIso });
+          } else {
+            tx.set(counterRef, {
+              id: 'orders',
+              lastSequence: nextSequence,
+              updatedAt: nowIso,
+              initializedFromHistoricalMax: Math.max(historicalMax, historicalMaxSeqRef.current - 1),
+            });
+          }
+        }
+
+        const finalPaymentsToWrite = evaluation.paymentsToWrite.map(p => ({
+          ...p,
+          orderNumber: resolvedOrderNumber,
+        }));
+        committedPayments = finalPaymentsToWrite;
+
+        for (const pay of finalPaymentsToWrite) {
           tx.set(doc(db, 'payments', pay.id), sanitizeForFirestore(pay));
 
           const movId = `cm_sale_${pay.id}`;
@@ -2048,7 +2701,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               amount: pay.amount,
               paymentMethod: pay.method,
               referenceId: orderId,
-              description: `Cobro ${liveOrder.orderNumber} (${pay.method.toUpperCase()})${pay.sinpeReference ? ` Ref:${pay.sinpeReference}` : ''}`,
+              description: `Cobro ${resolvedOrderNumber} (${pay.method.toUpperCase()})${pay.sinpeReference ? ` Ref:${pay.sinpeReference}` : ''}`,
               performedBy: getActorName(),
               createdAt: nowIso,
             })
@@ -2070,46 +2723,164 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           expectedCash: nextExpected,
         });
 
-        // CRITICAL: Paying an order NEVER silently marks kitchen operationalStatus as 'delivered'!
-        const currentOp = resolveOperationalStatus(liveOrder);
-        tx.set(
-          orderRef,
-          sanitizeForFirestore({
-            ...liveOrder,
-            paidAmount: evaluation.nextPaidTotal,
-            financialStatus: evaluation.nextFinStatus,
-            paymentStatus: evaluation.nextFinStatus,
-            paymentMethod: finalPaymentMethod,
-            paidAt: evaluation.isNowFullyPaid ? nowIso : liveOrder.paidAt,
-            status: toLegacyOrderStatus(currentOp, evaluation.nextFinStatus),
-            updatedAt: nowIso,
-          }),
-          { merge: true }
-        );
+        // Atomic delta inventory deduction: guarantees direct checkout NEVER skips inventory
+        // and save+pay NEVER double-deducts (and works for Colaborador within firestore.rules!)
+        let nextItems = baseLiveOrder.items;
+        let nextInventoryDeducted = Boolean(baseLiveOrder.inventoryDeducted);
+        let nextInventoryDeductedAt = baseLiveOrder.inventoryDeductedAt;
 
-        // Free table ONLY if fully paid AND already delivered (or if ventana/expres)
-        if (evaluation.isNowFullyPaid && liveOrder.serviceType === 'mesa' && liveOrder.tableId) {
-          tx.update(doc(db, 'tables', liveOrder.tableId), {
-            status: currentOp === 'delivered' ? 'libre' : 'activa',
-            currentOrderId: currentOp === 'delivered' ? null : orderId,
-            updatedAt: nowIso,
+        const shouldDeductInventoryNow =
+          evaluation.isNowFullyPaid ||
+          !orderSnap.exists() ||
+          restaurantConfig.inventoryDeductionTrigger === 'kitchen_auth';
+
+        if (shouldDeductInventoryNow) {
+          const plan = computeOrderInventoryDeductionPlan({
+            items: baseLiveOrder.items,
+            isAdmin,
+            recipes,
+            recipeFormulas,
+            inventory,
           });
+          if (plan.deltas.length > 0) {
+            const qtySignature = plan.updatedItems
+              .map((i: OrderLineItem) => `${i.deductedQuantity || 0}`)
+              .join('_')
+              .slice(0, 24);
+            for (const d of plan.deltas) {
+              tx.update(doc(db, 'inventory_items', d.itemId), {
+                currentStock: increment(-d.deltaQty),
+                updatedAt: nowIso,
+              });
+              const invMovId = buildDeterministicInventoryMovementId(
+                orderId,
+                d.itemId,
+                `pay_${qtySignature}`
+              );
+              tx.set(
+                doc(db, 'inventory_movements', invMovId),
+                sanitizeForFirestore({
+                  id: invMovId,
+                  itemId: d.itemId,
+                  itemName: d.itemName,
+                  type: 'consumption',
+                  quantity: d.deltaQty,
+                  previousStock: d.previousStock,
+                  newStock: d.newStock,
+                  reason: `Consumo automático orden ${resolvedOrderNumber}`,
+                  referenceId: orderId,
+                  performedBy: getActorName(),
+                  createdAt: nowIso,
+                })
+              );
+            }
+            nextItems = plan.updatedItems;
+            nextInventoryDeducted = true;
+            nextInventoryDeductedAt = nextInventoryDeductedAt || nowIso;
+          }
+        }
+
+        // CRITICAL: Paying an order NEVER marks operationalStatus as 'delivered'!
+        // If paid directly from draft/pending_auth, mark 'authorized' (saved in POS) while remaining undelivered.
+        const currentOp = resolveOperationalStatus(baseLiveOrder);
+        const nextOp: OperationalOrderStatus =
+          currentOp === 'draft' || currentOp === 'pending_auth' ? 'authorized' : currentOp;
+        const nextLegacyStatus = toLegacyOrderStatus(nextOp, evaluation.nextFinStatus);
+
+        committedOrder = {
+          ...baseLiveOrder,
+          orderNumber: resolvedOrderNumber,
+          items: nextItems,
+          operationalStatus: nextOp,
+          authorizedAt:
+            nextOp === 'authorized' && !baseLiveOrder.authorizedAt
+              ? nowIso
+              : baseLiveOrder.authorizedAt,
+          paidAmount: evaluation.nextPaidTotal,
+          financialStatus: evaluation.nextFinStatus,
+          paymentStatus: toLegacyPaymentStatus(evaluation.nextFinStatus),
+          paymentMethod: finalPaymentMethod,
+          paidAt: evaluation.isNowFullyPaid ? nowIso : baseLiveOrder.paidAt,
+          status: nextLegacyStatus,
+          inventoryDeducted: nextInventoryDeducted,
+          inventoryDeductedAt: nextInventoryDeductedAt,
+          updatedAt: nowIso,
+        };
+
+        if (orderSnap.exists()) {
+          tx.update(
+            orderRef,
+            sanitizeForFirestore({
+              orderNumber: committedOrder.orderNumber,
+              items: committedOrder.items,
+              operationalStatus: committedOrder.operationalStatus,
+              authorizedAt: committedOrder.authorizedAt,
+              paidAmount: committedOrder.paidAmount,
+              financialStatus: committedOrder.financialStatus,
+              paymentStatus: committedOrder.paymentStatus,
+              paymentMethod: committedOrder.paymentMethod,
+              paidAt: committedOrder.paidAt,
+              status: committedOrder.status,
+              inventoryDeducted: committedOrder.inventoryDeducted,
+              inventoryDeductedAt: committedOrder.inventoryDeductedAt,
+              updatedAt: nowIso,
+            })
+          );
+        } else {
+          tx.set(orderRef, sanitizeForFirestore(committedOrder));
+        }
+
+        // Update or release table atomically (release ONLY when BOTH fully paid AND delivered)
+        if (tableRef && tableSnap?.exists()) {
+          const liveTable = tableSnap.data() as RestaurantTable;
+          const release = shouldReleaseTableForOrder(committedOrder);
+          if (!release || !liveTable.currentOrderId || liveTable.currentOrderId === orderId) {
+            tx.update(tableRef, {
+              status: release ? 'libre' : 'activa',
+              currentOrderId: release ? null : orderId,
+              updatedAt: nowIso,
+            });
+          }
         }
       });
 
-      // Trigger inventory deduction if configured for payment moment
-      if (txFullyPaid && restaurantConfig.inventoryDeductionTrigger === 'payment') {
-        const updatedItems = await deductInventoryDeltaForOrder(order);
-        await updateDoc(doc(db, 'orders', orderId), {
-          items: sanitizeForFirestore(updatedItems),
-          inventoryDeducted: true,
-          inventoryDeductedAt: nowIso,
-        });
+      if (committedOrder.tableId) {
+        delete tableDraftsRef.current[committedOrder.tableId];
+      }
+      if (currentOrder?.id === committedOrder.id) {
+        setCurrentOrder(committedOrder);
       }
 
-      return { success: true, change: totalChange, payments: createdPayments };
+      return {
+        success: true,
+        status: 'confirmed',
+        attemptKey,
+        expectedPaymentIds,
+        change: totalChange,
+        payments: committedPayments,
+        order: committedOrder,
+        isFullyPaid: txFullyPaid,
+      };
     } catch (error: any) {
-      return { success: false, error: error?.message || 'Error procesando el cobro.' };
+      if (isLikelyNetworkOrAmbiguousError(error)) {
+        return {
+          success: false,
+          status: 'pending_verification',
+          attemptKey,
+          expectedPaymentIds,
+          error:
+            'Se perdió la conexión o la respuesta del servidor fue interrumpida durante el cobro. Estado pendiente de verificación: compruebe el resultado antes de intentar cobrar nuevamente.',
+        };
+      }
+      return {
+        success: false,
+        status: 'rejected',
+        attemptKey,
+        expectedPaymentIds,
+        error: error?.message || 'Error procesando el cobro.',
+      };
+    } finally {
+      inFlightPaymentsRef.current.delete(orderId);
     }
   };
 
@@ -2404,13 +3175,19 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const printOrderTicket = (order: RestaurantOrder) => {
     const previousPrints = kitchenTickets.filter(t => t.orderId === order.id).length;
     const isCopy = previousPrints > 0;
-    const ticket = createKitchenTicketFromOrder(order, isCopy, previousPrints);
+    const ticket: KitchenTicket = {
+      ...createKitchenTicketFromOrder(order, isCopy, previousPrints),
+      printedBy: getActorName(),
+      documentType: 'kitchen_comanda',
+      paperWidth: restaurantConfig.printerWidth,
+    };
     setActiveTicketToPrint(ticket);
-    printKitchenTicket(ticket, restaurantConfig.printerWidth);
+    const printRequested = printKitchenTicket(ticket, restaurantConfig.printerWidth);
 
     setDoc(doc(db, 'kitchen_tickets', ticket.id), sanitizeForFirestore(ticket)).catch(err =>
       console.warn('Error guardando registro de ticket:', err)
     );
+    return { ticket, printRequested };
   };
 
   // ------------------------------------------------------------------------
@@ -3038,9 +3815,9 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toggleTableActive,
         importPollosKarenOfficialMenu,
         orders,
-        kitchenOrders,
         currentOrder,
         setCurrentOrder,
+        openOrderInPOS,
         createNewOrder,
         addItemToCurrentOrder,
         updateOrderItemQuantity,
@@ -3049,8 +3826,6 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setOrderDeliveryDetails,
         setOrderDiscount,
         saveActiveOrder,
-        authorizeOrderToKitchen,
-        updateKitchenOrderStatus,
         markOrderDelivered,
         updateOrderStatus,
         cancelOrder,
@@ -3069,6 +3844,7 @@ export const POSProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         staleOpenRegisters,
         cashMovements,
         recordOrderPayment,
+        verifyPaymentAttempt,
         completeOrderPayment,
         refundPayment,
         recordPhysicalCount,

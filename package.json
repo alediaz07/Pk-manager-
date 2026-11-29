@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "DISABLE_AUTO_LISTEN=true tsx tests/security.test.ts && tsx tests/operations.test.ts && DISABLE_AUTO_LISTEN=true tsx tests/concurrency.test.ts",
+    "test": "DISABLE_AUTO_LISTEN=true tsx tests/security.test.ts && tsx tests/operations.test.ts && DISABLE_AUTO_LISTEN=true tsx tests/concurrency.test.ts && tsx tests/phase1-pos.test.ts",
+    "test:rules:emulator": "firebase emulators:exec --only firestore --project pk-manager-test \"tsx tests/firestore-rules.emulator.test.ts\"",
     "scan:secrets": "node scripts/scan-secrets.mjs",
     "scan:dist": "node scripts/scan-secrets.mjs --dist"
   },

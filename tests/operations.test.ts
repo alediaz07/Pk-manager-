@@ -80,15 +80,19 @@ runTest('Estado operativo y estado financiero son independientes', () => {
   assert.equal(resolveFinancialStatus({ paymentStatus: 'unpaid', status: 'in_kitchen' }), 'unpaid');
 });
 
-// 3. Role-based Operational State Machine transitions
-runTest('Transiciones de estado: cocina solo avanza authorized -> in_preparation -> ready y no anula', () => {
-  assert.equal(canTransitionOperationalStatus('authorized', 'in_preparation', 'cocina').allowed, true);
-  assert.equal(canTransitionOperationalStatus('in_preparation', 'ready', 'cocina').allowed, true);
-  assert.equal(canTransitionOperationalStatus('ready', 'delivered', 'cocina').allowed, false);
-  assert.equal(canTransitionOperationalStatus('authorized', 'cancelled', 'cocina').allowed, false);
+// 3. Role-based Operational State Machine transitions (2 roles; direct POS delivery without KDS)
+runTest('Transiciones de estado: entrega directa desde POS sin KDS, bloqueo de rol retirado cocina y anulación solo admin', () => {
+  assert.equal(canTransitionOperationalStatus('pending_auth', 'authorized', 'colaborador').allowed, true);
+  assert.equal(canTransitionOperationalStatus('authorized', 'delivered', 'colaborador').allowed, true);
+  assert.equal(canTransitionOperationalStatus('pending_auth', 'delivered', 'colaborador').allowed, true);
   assert.equal(canTransitionOperationalStatus('authorized', 'cancelled', 'colaborador').allowed, false);
   assert.equal(canTransitionOperationalStatus('authorized', 'cancelled', 'admin').allowed, true);
   assert.equal(canTransitionOperationalStatus('cancelled', 'authorized', 'admin').allowed, false);
+  // Retired legacy role 'cocina' has zero operational permissions
+  assert.equal(canTransitionOperationalStatus('authorized', 'in_preparation', 'cocina').allowed, false);
+  assert.equal(canTransitionOperationalStatus('in_preparation', 'ready', 'cocina').allowed, false);
+  assert.equal(canTransitionOperationalStatus('authorized', 'delivered', 'cocina').allowed, false);
+  assert.equal(canTransitionOperationalStatus('authorized', 'cancelled', 'cocina').allowed, false);
 });
 
 // 4. Exact Cash Register Expected Cash Formula (all 7 components)

@@ -50,13 +50,18 @@ async function main() {
     assert.equal(serverSrc.includes('Content-Security-Policy'), true, 'Debe incluir CSP');
   });
 
-  // 2. Static audit of firestore.rules
-  await runTest('firestore.rules cumple deny-by-default, 3 roles, aislamiento cocina e inmutabilidad auditoría', () => {
+  // 2. Static audit of firestore.rules, KDS removal, and 2-role RBAC
+  await runTest('firestore.rules cumple deny-by-default, 2 roles, retiro KDS, archivo kitchen_orders e inmutabilidad auditoría', () => {
     const rules = fs.readFileSync(path.join(rootDir, 'firestore.rules'), 'utf8');
     assert.equal(rules.includes('allow read, write: if false;'), true, 'Debe existir catch-all deny-by-default');
-    assert.equal(rules.includes('function isCocina()'), true, 'Debe existir función isCocina()');
+    assert.equal(rules.includes('function isCocina()'), false, 'isCocina() debe haberse eliminado de firestore.rules');
     assert.equal(rules.includes('function isActiveUser()'), true, 'Debe verificar usuario activo');
-    assert.equal(rules.includes('match /kitchen_orders/{orderId}'), true, 'Debe existir colección aislada /kitchen_orders');
+    assert.equal(rules.includes("incoming().role in ['admin', 'colaborador']"), true, 'Solo se permiten roles admin y colaborador');
+    assert.equal(rules.includes("incoming().role == 'colaborador'"), true, 'Invitaciones Google solo permiten rol colaborador');
+    assert.equal(rules.includes('match /kitchen_orders/{orderId}'), true, 'Debe preservarse /kitchen_orders como archivo histórico');
+    const kitchenSection = rules.slice(rules.indexOf('match /kitchen_orders/{orderId}'), rules.indexOf('match /payments/{paymentId}'));
+    assert.equal(kitchenSection.includes('allow read: if isAdmin();'), true, 'kitchen_orders debe ser solo lectura para admin');
+    assert.equal(kitchenSection.includes('allow write: if false;'), true, 'kitchen_orders debe bloquear toda nueva escritura');
     assert.equal(rules.includes('match /payments/{paymentId}'), true, 'Debe existir colección /payments');
     assert.equal(rules.includes('match /purchase_invoice_locks/{lockId}'), true, 'Debe existir bloqueo atómico de facturas duplicadas');
     assert.equal(rules.includes('allow update, delete: if false;'), true, 'audit_logs debe prohibir update y delete');
@@ -66,6 +71,13 @@ async function main() {
     assert.equal(rules.includes("!('publicTrackingCode' in incoming())"), true, 'Los pedidos nuevos no deben aceptar publicTrackingCode');
     assert.equal(rules.includes("'rotate_qr'"), false, 'rotate_qr debe haberse eliminado de audit_logs');
     assert.equal(fs.existsSync(path.join(rootDir, 'src/components/public/PublicMenuView.tsx')), false, 'PublicMenuView.tsx no debe existir');
+    assert.equal(fs.existsSync(path.join(rootDir, 'src/components/kitchen/KitchenDisplayView.tsx')), false, 'KitchenDisplayView.tsx no debe existir');
+    assert.equal(fs.existsSync(path.join(rootDir, 'docs/MANUAL_COCINA.md')), false, 'docs/MANUAL_COCINA.md no debe existir');
+    const posCtx = fs.readFileSync(path.join(rootDir, 'src/context/POSContext.tsx'), 'utf8');
+    assert.equal(posCtx.includes("collection(db, 'kitchen_orders')"), false, 'POSContext no debe leer ni suscribirse a kitchen_orders');
+    assert.equal(posCtx.includes("doc(db, 'kitchen_orders'"), false, 'POSContext no debe escribir en kitchen_orders');
+    const authCtx = fs.readFileSync(path.join(rootDir, 'src/context/AuthContext.tsx'), 'utf8');
+    assert.equal(authCtx.includes("storedRole === 'cocina'"), true, 'AuthContext debe bloquear cuentas históricas con rol cocina sin convertirlas');
     const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
     assert.equal(Boolean(pkg.dependencies?.qrcode || pkg.dependencies?.['@types/qrcode']), false, 'qrcode no debe estar en package.json');
   });
@@ -91,8 +103,8 @@ async function main() {
     }
   });
 
-  // 4. Kitchen ticket contains ZERO prices; internal receipt MUST contain NON_FISCAL_DISCLAIMER
-  await runTest('Comanda de cocina omite precios y comprobante interno incluye leyenda NO FISCAL', () => {
+  // 4. Kitchen ticket (58mm & 80mm, original & copy) contains ZERO prices; internal receipt MUST contain NON_FISCAL_DISCLAIMER
+  await runTest('Comanda de cocina (58mm/80mm y reimpresión) omite precios y comprobante interno incluye leyenda NO FISCAL', () => {
     const sampleOrder: RestaurantOrder = {
       id: 'ord-sec-1',
       orderNumber: 'M-901',
@@ -111,6 +123,7 @@ async function main() {
           subtotal: 7600,
         },
       ],
+      observations: 'Entregar junto con fresco',
       status: 'in_kitchen',
       operationalStatus: 'authorized',
       financialStatus: 'paid',
@@ -125,9 +138,19 @@ async function main() {
     };
 
     const ticket = createKitchenTicketFromOrder(sampleOrder, false, 0);
-    const kitchenHtml = buildKitchenTicketHtml(ticket, '80mm');
-    assert.equal(kitchenHtml.includes('3,800') || kitchenHtml.includes('8,360') || kitchenHtml.includes('₡'), false, 'Comanda de cocina nunca debe incluir precios ni montos');
-    assert.equal(kitchenHtml.includes('POLLO'), true, 'Comanda de cocina debe incluir proteína');
+    const kitchenHtml80 = buildKitchenTicketHtml(ticket, '80mm');
+    assert.equal(kitchenHtml80.includes('3,800') || kitchenHtml80.includes('8,360') || kitchenHtml80.includes('₡'), false, 'Comanda 80mm nunca debe incluir precios ni montos');
+    assert.equal(kitchenHtml80.includes('M-901'), true, 'Comanda debe incluir número de orden');
+    assert.equal(kitchenHtml80.includes('MESA'), true, 'Comanda debe incluir tipo de servicio');
+    assert.equal(kitchenHtml80.includes('Pollo'), true, 'Comanda debe incluir proteína');
+    assert.equal(kitchenHtml80.includes('Entregar junto con fresco'), true, 'Comanda debe incluir observaciones');
+
+    const copyTicket = createKitchenTicketFromOrder(sampleOrder, true, 2);
+    const kitchenHtml58 = buildKitchenTicketHtml(copyTicket, '58mm');
+    assert.equal(kitchenHtml58.includes('58mm'), true, 'Comanda 58mm debe aplicar ancho 58mm');
+    assert.equal(kitchenHtml58.includes('*** COPIA ***'), true, 'Reimpresión debe mostrar marca COPIA');
+    assert.equal(kitchenHtml58.includes('REIMPRESIÓN #2'), true, 'Reimpresión debe indicar número de reimpresión');
+    assert.equal(kitchenHtml58.includes('₡') || kitchenHtml58.includes('8,360'), false, 'Reimpresión 58mm nunca debe incluir precios');
 
     const receiptHtml = buildInternalSalesReceiptHtml(sampleOrder, [], { paperWidth: '80mm' });
     assert.equal(receiptHtml.includes(NON_FISCAL_DISCLAIMER), true, 'Comprobante interno debe mostrar DOCUMENTO INTERNO — NO FISCAL');
@@ -143,11 +166,13 @@ async function main() {
         users: [{ id: 'u1', role: 'admin' }],
         admins: [{ id: 'a1' }],
         audit_logs: [{ id: 'log1' }],
+        kitchen_orders: [{ id: 'ko1' }],
         products: [{ id: 'p1', name: 'Casado', price: 3800 }],
       },
     };
     const validation = validateBackupPayload(raw);
     assert.equal(validation.valid, true);
+    assert.equal(FORBIDDEN_BACKUP_COLLECTIONS.includes('kitchen_orders'), true, 'kitchen_orders histórica debe estar excluida de restauraciones');
     for (const forbidden of FORBIDDEN_BACKUP_COLLECTIONS) {
       assert.equal(
         forbidden in validation.collectionCounts,
@@ -155,7 +180,7 @@ async function main() {
         `Colección protegida ${forbidden} nunca debe ser restaurable`
       );
     }
-    assert.ok(validation.warnings.length >= 3, 'Debe advertir que las colecciones protegidas serán omitidas');
+    assert.ok(validation.warnings.length >= 4, 'Debe advertir que las colecciones protegidas serán omitidas');
     assert.equal(validation.collectionCounts.products, 1);
 
     const manyOps = Array.from({ length: 950 }, (_, i) => ({ id: i }));

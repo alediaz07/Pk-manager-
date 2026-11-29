@@ -49,10 +49,9 @@ export const AuditView: React.FC = () => {
   const [newRole, setNewRole] = useState<UserRole>('colaborador');
   const [isCreatingUser, setIsCreatingUser] = useState(false);
 
-  // Pre-authorized Google Invite State
+  // Pre-authorized Google Invite State (only colaborador allowed)
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
-  const [inviteRole, setInviteRole] = useState<'colaborador' | 'cocina'>('colaborador');
 
   if (!isAdmin) {
     return (
@@ -146,10 +145,10 @@ export const AuditView: React.FC = () => {
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await createUserInvite(inviteEmail, inviteName, inviteRole);
+      await createUserInvite(inviteEmail, inviteName, 'colaborador');
       setInviteEmail('');
       setInviteName('');
-      showBanner('success', `Correo preautorizado para iniciar con Google (${inviteRole.toUpperCase()}).`);
+      showBanner('success', 'Correo preautorizado para iniciar con Google (COLABORADOR).');
     } catch (err: any) {
       showBanner('error', err?.message || 'Error creando preautorización.');
     }
@@ -181,14 +180,14 @@ export const AuditView: React.FC = () => {
           <div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold text-red-600 uppercase tracking-wider bg-red-50 px-2 py-0.5 rounded-md">
-                Seguridad, Usuarios (3 Roles) &amp; Respaldos
+                Seguridad, Usuarios (2 Roles) &amp; Respaldos
               </span>
             </div>
             <h1 className="text-2xl font-black text-gray-900 mt-1">
               Bitácora de Auditoría y Control de Acceso
             </h1>
             <p className="text-xs text-gray-500 mt-0.5">
-              Gestione cuentas de Administrador, Colaborador y Cocina (KDS), preautorice correos de Google y administre respaldos por lotes.
+              Gestione cuentas de Administrador y Colaborador, preautorice correos de Google y administre respaldos por lotes.
             </p>
           </div>
 
@@ -254,10 +253,10 @@ export const AuditView: React.FC = () => {
               </div>
               <div>
                 <h2 className="font-black text-base text-gray-900">
-                  Cuentas de Personal Activas (Admin / Colaborador / Cocina)
+                  Cuentas de Personal (Administrador / Colaborador)
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Cualquier persona no registrada o suspendida es bloqueada inmediatamente al intentar ingresar.
+                  Cualquier persona no registrada, suspendida o con rol histórico retirado (Cocina) es bloqueada automáticamente al ingresar.
                 </p>
               </div>
             </div>
@@ -286,6 +285,7 @@ export const AuditView: React.FC = () => {
               <tbody className="divide-y divide-gray-100">
                 {usersList.map(u => {
                   const isPrimary = u.email?.toLowerCase() === 'alejandrodiazortiz07@gmail.com';
+                  const isLegacyCocina = u.role === 'cocina';
                   return (
                     <tr key={u.uid} className="hover:bg-gray-50">
                       <td className="py-2.5 px-3 font-bold text-gray-900">
@@ -303,26 +303,48 @@ export const AuditView: React.FC = () => {
                             Administrador
                           </span>
                         ) : (
-                          <select
-                            value={u.role}
-                            onChange={e => handleRoleChange(u.uid, e.target.value as UserRole, u.email)}
-                            className="px-2 py-1 rounded-lg border border-gray-300 bg-white font-bold text-[11px]"
-                          >
-                            <option value="admin">Administrador</option>
-                            <option value="colaborador">Colaborador</option>
-                            <option value="cocina">Cocina (KDS)</option>
-                          </select>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <select
+                              value={u.role}
+                              onChange={e => {
+                                const nextVal = e.target.value;
+                                if (nextVal === 'admin' || nextVal === 'colaborador') {
+                                  handleRoleChange(u.uid, nextVal, u.email);
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg border border-gray-300 bg-white font-bold text-[11px]"
+                            >
+                              {isLegacyCocina && (
+                                <option value="cocina" disabled>
+                                  Cocina (Rol retirado — sin acceso)
+                                </option>
+                              )}
+                              <option value="admin">Administrador</option>
+                              <option value="colaborador">Colaborador</option>
+                            </select>
+                            {isLegacyCocina && (
+                              <span className="text-[10px] bg-amber-100 text-amber-900 px-2 py-0.5 rounded-md font-bold">
+                                Sin acceso operativo
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-2.5 px-3">
                         <span
                           className={`px-2 py-0.5 rounded-md font-bold text-[10px] ${
-                            u.active !== false
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-gray-200 text-gray-600'
+                            isLegacyCocina
+                              ? 'bg-amber-100 text-amber-800'
+                              : u.active !== false
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-gray-200 text-gray-600'
                           }`}
                         >
-                          {u.active !== false ? 'Activo' : 'Suspendido'}
+                          {isLegacyCocina
+                            ? 'Bloqueado (Histórico)'
+                            : u.active !== false
+                              ? 'Activo'
+                              : 'Suspendido'}
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-right">
@@ -370,14 +392,9 @@ export const AuditView: React.FC = () => {
                 placeholder="correo.google@gmail.com"
                 className="px-3 py-2 rounded-xl border border-gray-300"
               />
-              <select
-                value={inviteRole}
-                onChange={e => setInviteRole(e.target.value as 'colaborador' | 'cocina')}
-                className="px-3 py-2 rounded-xl border border-gray-300 bg-white font-bold"
-              >
-                <option value="colaborador">Colaborador (Salón/Caja)</option>
-                <option value="cocina">Cocina (KDS)</option>
-              </select>
+              <div className="px-3 py-2 rounded-xl border border-gray-200 bg-gray-50 font-bold text-gray-700 flex items-center">
+                Colaborador (Salón/Caja)
+              </div>
               <button
                 type="submit"
                 className="py-2 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
@@ -515,7 +532,7 @@ export const AuditView: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Create Staff Account (3 Roles) */}
+      {/* Modal: Create Staff Account (2 Roles) */}
       {isCreateUserOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
@@ -540,7 +557,7 @@ export const AuditView: React.FC = () => {
                 required
                 value={newDisplayName}
                 onChange={e => setNewDisplayName(e.target.value)}
-                placeholder="Ej. Carlos Mora (Cocina)"
+                placeholder="Ej. Carlos Mora (Caja)"
                 className="w-full px-3 py-2 rounded-xl border border-gray-300 font-semibold"
               />
             </div>
@@ -552,7 +569,7 @@ export const AuditView: React.FC = () => {
                 required
                 value={newEmail}
                 onChange={e => setNewEmail(e.target.value)}
-                placeholder="cocina@polloskaren.cr"
+                placeholder="cajero@polloskaren.cr"
                 className="w-full px-3 py-2 rounded-xl border border-gray-300 font-semibold"
               />
             </div>
@@ -579,7 +596,6 @@ export const AuditView: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl border border-gray-300 bg-white font-bold"
                 >
                   <option value="colaborador">Colaborador (Salón/Caja)</option>
-                  <option value="cocina">Cocina (Solo KDS)</option>
                   <option value="admin">Administrador (Total)</option>
                 </select>
               </div>

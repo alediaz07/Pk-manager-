@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { RestaurantOrder, OrderStatus, ServiceType } from '../../types';
+import { RestaurantOrder } from '../../types';
 import { formatCRC, formatDateTime } from '../../utils/formatters';
 import { useAuth } from '../../context/AuthContext';
 import {
@@ -20,6 +20,7 @@ import {
 import {
   FINANCIAL_STATUS_LABELS,
   OPERATIONAL_STATUS_LABELS,
+  isOrderActiveInPOS,
   resolveFinancialStatus,
   resolveOperationalStatus,
 } from '../../utils/orderStateMachine';
@@ -31,7 +32,7 @@ interface ActiveOrdersModalProps {
   onSelectOrder: (order: RestaurantOrder) => void;
   onPayOrder: (order: RestaurantOrder) => void;
   onPrintTicket: (order: RestaurantOrder) => void;
-  onUpdateStatus: (orderId: string, status: OrderStatus) => void;
+  onMarkDelivered: (orderId: string) => void;
   onCancelOrder: (
     orderId: string,
     reason: string,
@@ -46,7 +47,7 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
   onSelectOrder,
   onPayOrder,
   onPrintTicket,
-  onUpdateStatus,
+  onMarkDelivered,
   onCancelOrder,
 }) => {
   const { isAdmin } = useAuth();
@@ -58,9 +59,7 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
 
   if (!isOpen) return null;
 
-  const activeOrders = orders.filter(
-    o => o.paymentStatus !== 'paid' && o.status !== 'cancelled'
-  );
+  const activeOrders = orders.filter(isOrderActiveInPOS);
 
   const filtered = activeOrders.filter(o => {
     const matchesType = filterType === 'all' || o.serviceType === filterType;
@@ -97,7 +96,7 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
               Comandas Activas en Salón y Despacho ({activeOrders.length})
             </h2>
             <p className="text-xs text-gray-500 mt-0.5">
-              Toque una comanda para verla en pantalla, actualizar su estado de cocina o proceder al cobro.
+              Toque una comanda para verla en pantalla, reimprimir la comanda, marcar entrega o proceder al cobro.
             </p>
           </div>
           <button
@@ -182,12 +181,34 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
                       </span>
 
                       {/* Separated Operational & Financial Badges */}
-                      <span className="text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border bg-amber-100 text-amber-800 border-amber-300">
-                        {OPERATIONAL_STATUS_LABELS[resolveOperationalStatus(ord)]}
-                      </span>
-                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border bg-gray-100 text-gray-700 border-gray-300">
-                        {FINANCIAL_STATUS_LABELS[resolveFinancialStatus(ord)]}
-                      </span>
+                      {(() => {
+                        const opStatus = resolveOperationalStatus(ord);
+                        const finStatus = resolveFinancialStatus(ord);
+                        return (
+                          <>
+                            <span
+                              className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${
+                                opStatus === 'delivered'
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : 'bg-amber-100 text-amber-800 border-amber-300'
+                              }`}
+                            >
+                              {OPERATIONAL_STATUS_LABELS[opStatus]}
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${
+                                finStatus === 'paid'
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : finStatus === 'partially_paid'
+                                  ? 'bg-blue-100 text-blue-800 border-blue-300'
+                                  : 'bg-gray-100 text-gray-700 border-gray-300'
+                              }`}
+                            >
+                              {FINANCIAL_STATUS_LABELS[finStatus]}
+                            </span>
+                          </>
+                        );
+                      })()}
                     </div>
 
                     {/* Items Summary */}
@@ -227,17 +248,18 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      {/* Status Changer Buttons */}
-                      {ord.status === 'in_kitchen' && (
-                        <button
-                          onClick={() => onUpdateStatus(ord.id, 'served')}
-                          className="px-2.5 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold rounded-xl text-xs flex items-center gap-1 border border-blue-200 transition"
-                          title="Marcar como servida / lista para entrega"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Listo</span>
-                        </button>
-                      )}
+                      {/* Direct POS delivery action without KDS */}
+                      {resolveOperationalStatus(ord) !== 'delivered' &&
+                        resolveOperationalStatus(ord) !== 'cancelled' && (
+                          <button
+                            onClick={() => onMarkDelivered(ord.id)}
+                            className="px-2.5 py-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold rounded-xl text-xs flex items-center gap-1 border border-blue-200 transition"
+                            title="Registrar entrega al cliente"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Marcar entregada</span>
+                          </button>
+                        )}
 
                       <button
                         onClick={() => {
@@ -260,15 +282,23 @@ export const ActiveOrdersModal: React.FC<ActiveOrdersModalProps> = ({
                         <ArrowRight className="w-3 h-3" />
                       </button>
 
-                      <button
-                        onClick={() => {
-                          onPayOrder(ord);
-                        }}
-                        className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs flex items-center gap-1 shadow-xs transition"
-                      >
-                        <CreditCard className="w-3.5 h-3.5" />
-                        <span>Cobrar</span>
-                      </button>
+                      {resolveFinancialStatus(ord) !== 'paid' ? (
+                        <button
+                          onClick={() => {
+                            onPayOrder(ord);
+                          }}
+                          className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded-xl text-xs flex items-center gap-1 shadow-xs transition"
+                        >
+                          <CreditCard className="w-3.5 h-3.5" />
+                          <span>
+                            {resolveFinancialStatus(ord) === 'partially_paid' ? 'Cobrar saldo' : 'Cobrar'}
+                          </span>
+                        </button>
+                      ) : (
+                        <span className="px-2.5 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold rounded-xl text-xs">
+                          Pagada
+                        </span>
+                      )}
 
                       {isAdmin && (
                         <button

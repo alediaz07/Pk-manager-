@@ -50,8 +50,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
-        run: npm install --no-audit
+      - name: Install dependencies (deterministic lockfile)
+        run: npm ci --no-audit
 
       - name: TypeScript typecheck (lint)
         run: npm run lint

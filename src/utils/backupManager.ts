@@ -24,6 +24,7 @@ export const FORBIDDEN_BACKUP_COLLECTIONS = [
   'user_invites',
   'audit_logs',
   'purchase_invoice_locks',
+  'kitchen_orders',
 ] as const;
 
 export interface BackupPayload {

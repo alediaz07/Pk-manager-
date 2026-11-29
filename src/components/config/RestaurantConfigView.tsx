@@ -176,7 +176,7 @@ export const RestaurantConfigView: React.FC = () => {
               }
               className="w-full px-3 py-2 rounded-xl border border-gray-300 bg-white"
             >
-              <option value="kitchen_auth">Al autorizar comanda a cocina (Recomendado)</option>
+              <option value="kitchen_auth">Al guardar comanda en POS (Recomendado)</option>
               <option value="payment">Al confirmar cobro en caja</option>
             </select>
           </div>

@@ -29,6 +29,7 @@ service cloud.firestore {
     function isPrimaryAdmin() {
       return isSignedIn() &&
         request.auth.token.email != null &&
+        request.auth.token.email_verified == true &&
         request.auth.token.email == 'alejandrodiazortiz07@gmail.com';
     }
 
@@ -49,20 +50,18 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
     }
 
-    function isActiveUser() {
-      return isAdmin() || hasActiveProfile();
-    }
-
     function isColaborador() {
       return hasActiveProfile() && userRole() == 'colaborador';
     }
 
-    function isCocina() {
-      return hasActiveProfile() && userRole() == 'cocina';
-    }
-
     function isStaff() {
       return isAdmin() || isColaborador();
+    }
+
+    // Only operational roles (admin | colaborador) have active operational access.
+    // Legacy historical 'cocina' accounts retain their /users/{uid} record read-only without operational access.
+    function isActiveUser() {
+      return isStaff();
     }
 
     // ------------------------------------------------------------------------
@@ -72,10 +71,10 @@ service cloud.firestore {
       allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow list: if isAdmin();
 
-      // Only admins can create users freely; primary admin can bootstrap self;
-      // invited Google users may create ONLY their own doc matching an active admin invite.
+      // Only admins can create operational users (admin | colaborador); primary admin can bootstrap self;
+      // invited Google users may create ONLY their own doc matching an active admin invite for 'colaborador'.
       allow create: if isSignedIn() &&
-        incoming().role in ['admin', 'colaborador', 'cocina'] &&
+        incoming().role in ['admin', 'colaborador'] &&
         incoming().email is string && incoming().email.size() <= 128 &&
         incoming().displayName is string && incoming().displayName.size() <= 100 &&
         incoming().active is bool &&
@@ -86,11 +85,11 @@ service cloud.firestore {
             request.auth.uid == userId &&
             request.auth.token.email != null &&
             incoming().email == request.auth.token.email &&
-            incoming().role in ['colaborador', 'cocina'] &&
+            incoming().role == 'colaborador' &&
             incoming().active == true &&
             exists(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_'))) &&
             get(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_'))).data.active == true &&
-            get(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_'))).data.role == incoming().role
+            get(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower().replace('[^a-z0-9]', '_'))).data.role == 'colaborador'
           )
         );
 
@@ -105,14 +104,15 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 1b. Pre-authorized Google Invites (Admin manages; invited user may check own invite)
+    // 1b. Pre-authorized Google Invites (Admin manages; colaborador role only)
     match /user_invites/{inviteId} {
       allow get: if isAdmin() || (
         isSignedIn() &&
         request.auth.token.email != null &&
         inviteId == request.auth.token.email.lower().replace('[^a-z0-9]', '_')
       );
-      allow list, create, update, delete: if isAdmin();
+      allow list, delete: if isAdmin();
+      allow create, update: if isAdmin() && incoming().role == 'colaborador';
     }
 
     // 2. ADMINS (Strictly own-get or admin-only)
@@ -137,18 +137,21 @@ service cloud.firestore {
     // 5. TABLES & BARRA
     match /tables/{tableId} {
       allow read: if isStaff();
-      allow create, delete: if isAdmin();
-      allow update: if isAdmin() || (
-        isColaborador() &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOrderId', 'updatedAt']) &&
-        incoming().status in ['libre', 'activa', 'pendiente_pago']
+      allow create, delete: if isAdmin() && isValidId(tableId);
+      allow update: if isValidId(tableId) && (
+        isAdmin() || (
+          isColaborador() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentOrderId', 'updatedAt']) &&
+          incoming().status in ['libre', 'activa', 'pendiente_pago']
+        )
       );
     }
 
-    // 6. ORDERS (Cocina has ZERO access — Cocina reads only /kitchen_orders)
+    // 6. ORDERS (Internal POS orders — Admin & Colaborador only)
     match /orders/{orderId} {
       allow read: if isStaff();
       allow create: if isStaff() &&
+        isValidId(orderId) &&
         incoming().keys().hasAll([
           'orderNumber', 'serviceType', 'items', 'status', 'paymentStatus', 'subtotal', 'serviceCharge', 'total'
         ]) &&
@@ -198,26 +201,10 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 7. SANITIZED KITCHEN ORDERS (KDS — Strictly ZERO price/financial keys)
+    // 7. HISTORICAL KITCHEN ORDERS (KDS retired — preserved read-only for Admin, zero new writes)
     match /kitchen_orders/{orderId} {
-      allow read: if isActiveUser();
-      allow create: if isStaff() &&
-        !('total' in incoming()) &&
-        !('subtotal' in incoming()) &&
-        !('serviceCharge' in incoming()) &&
-        !('paymentMethod' in incoming()) &&
-        !('paymentStatus' in incoming()) &&
-        incoming().keys().hasAll([
-          'orderId', 'orderNumber', 'serviceType', 'operationalStatus', 'items', 'authorizedAt'
-        ]);
-      allow update: if isStaff() || (
-        isCocina() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'operationalStatus', 'startedAt', 'readyAt', 'updatedAt'
-        ]) &&
-        incoming().operationalStatus in ['in_preparation', 'ready']
-      );
-      allow delete: if isAdmin();
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // 8. PERSISTENT PAYMENTS (Append-only for staff; refunds admin-only)
@@ -235,9 +222,9 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 9. KITCHEN TICKETS (Thermal print audit)
+    // 9. KITCHEN TICKETS (Thermal print audit — Admin & Colaborador)
     match /kitchen_tickets/{ticketId} {
-      allow read, create: if isActiveUser();
+      allow read, create: if isStaff();
       allow update, delete: if isAdmin();
     }
 
@@ -323,7 +310,7 @@ service cloud.firestore {
 
     // 19. RESTAURANT CONFIG (Operational schedules, printer width, delivery fee)
     match /restaurant_config/{configId} {
-      allow read: if isActiveUser();
+      allow read: if isStaff();
       allow write: if isAdmin();
     }
 
@@ -384,6 +371,28 @@ service cloud.firestore {
         !exists(/databases/$(database)/documents/purchase_invoice_locks/$(lockId));
       allow update: if false;
       allow delete: if isAdmin();
+    }
+
+    // 22. ATOMIC SEQUENCE COUNTERS (Strictly monotonic +1 for order numbering; zero resets or deletes)
+    match /counters/{counterId} {
+      allow get: if isStaff() && isValidId(counterId);
+      allow list: if isAdmin();
+      allow create: if isStaff() &&
+        counterId == 'orders' &&
+        incoming().keys().hasAll(['id', 'lastSequence', 'updatedAt']) &&
+        incoming().keys().hasOnly(['id', 'lastSequence', 'updatedAt', 'initializedFromHistoricalMax']) &&
+        incoming().id == 'orders' &&
+        incoming().lastSequence is int &&
+        incoming().lastSequence >= 1 &&
+        incoming().updatedAt is string && incoming().updatedAt.size() <= 64 &&
+        (!('initializedFromHistoricalMax' in incoming()) || (incoming().initializedFromHistoricalMax is int && incoming().initializedFromHistoricalMax >= 0));
+      allow update: if isStaff() &&
+        counterId == 'orders' &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['lastSequence', 'updatedAt']) &&
+        incoming().lastSequence is int &&
+        incoming().lastSequence == existing().lastSequence + 1 &&
+        incoming().updatedAt is string && incoming().updatedAt.size() <= 64;
+      allow delete: if false;
     }
   }
 }

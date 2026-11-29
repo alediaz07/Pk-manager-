@@ -3,8 +3,9 @@
 ## 1. Inicio de Sesión y Gestión de Usuarios
 - Ingrese con su cuenta de Administrador (`role: "admin"`).
 - En **Auditoría y Usuarios**:
-  - Cree cuentas de **Colaborador** (salón/caja) o **Cocina** (tablet KDS) con contraseña segura (mínimo 8 caracteres con letras y números).
-  - Para acceso con Google Sign-In, cree primero una **Preautorización (Invitación)** con el correo exacto y el rol deseado. Ninguna cuenta externa puede autorregistrarse.
+  - Cree cuentas de **Colaborador** (salón/caja) o **Administrador** con contraseña segura (mínimo 8 caracteres con letras y números).
+  - Para acceso con Google Sign-In, cree primero una **Preautorización (Invitación)** de rol **Colaborador** con el correo exacto. Ninguna cuenta externa puede autorregistrarse.
+  - Si existen cuentas históricas con el rol retirado `cocina`, aparecen marcadas como bloqueadas sin acceso operativo y pueden conservarse así o reasignarse explícitamente a **Colaborador** o **Administrador**.
   - Desactivar un usuario revoca su sesión activa en tiempo real.
 
 ## 2. Configuración del Local y Menú Oficial

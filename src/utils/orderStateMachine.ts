@@ -84,7 +84,7 @@ export function resolveOperationalStatus(order: Partial<RestaurantOrder>): Opera
  */
 export function mapOperationalToLegacyStatus(
   op: OperationalOrderStatus,
-  _fin?: FinancialOrderStatus
+  fin?: FinancialOrderStatus
 ): OrderStatus {
   switch (op) {
     case 'draft':
@@ -97,13 +97,136 @@ export function mapOperationalToLegacyStatus(
     case 'dispatched':
       return 'served';
     case 'delivered':
-      return 'completed';
+      return fin === 'paid' ? 'completed' : 'served';
     case 'cancelled':
       return 'cancelled';
   }
 }
 
 export const toLegacyOrderStatus = mapOperationalToLegacyStatus;
+
+/**
+ * An order stays active in POS/Comandas Activas whenever it is NOT cancelled and
+ * either its operational delivery OR its payment is still pending.
+ * This guarantees paid-before-delivery orders stay visible to be delivered and reprinted,
+ * and delivered-before-payment orders stay visible to be charged.
+ */
+export function isOrderActiveInPOS(order: Partial<RestaurantOrder> | null | undefined): boolean {
+  if (!order) return false;
+  const op = resolveOperationalStatus(order);
+  const fin = resolveFinancialStatus(order);
+  if (op === 'cancelled' || order.status === 'cancelled') return false;
+  return op !== 'delivered' || fin !== 'paid';
+}
+
+/**
+ * A table is released ONLY when its order is cancelled OR both delivered AND fully paid.
+ */
+export function shouldReleaseTableForOrder(
+  order: Partial<RestaurantOrder> | null | undefined
+): boolean {
+  if (!order) return true;
+  const op = resolveOperationalStatus(order);
+  const fin = resolveFinancialStatus(order);
+  return op === 'cancelled' || order.status === 'cancelled' || (op === 'delivered' && fin === 'paid');
+}
+
+/**
+ * Unified Express coverage check preserving full backwards compatibility with
+ * historical records that stored `withinCoverage1Km` instead of `withinCoverageRadius`.
+ */
+export function isDeliveryWithinCoverage(
+  details?: Partial<RestaurantOrder['deliveryDetails']> | null
+): boolean {
+  if (!details) return false;
+  if (typeof details.withinCoverageRadius === 'boolean') {
+    return details.withinCoverageRadius;
+  }
+  if (typeof details.withinCoverage1Km === 'boolean') {
+    return details.withinCoverage1Km;
+  }
+  return false;
+}
+
+/**
+ * Normalizes DeliveryDetails onto canonical `withinCoverageRadius` while accepting
+ * historical `withinCoverage1Km` input without data loss.
+ */
+export function normalizeDeliveryDetails(
+  details: NonNullable<RestaurantOrder['deliveryDetails']>,
+  fallbackDeliveryFee: number = 0
+): NonNullable<RestaurantOrder['deliveryDetails']> {
+  const coverage =
+    typeof details.withinCoverageRadius === 'boolean'
+      ? details.withinCoverageRadius
+      : typeof details.withinCoverage1Km === 'boolean'
+        ? details.withinCoverage1Km
+        : true;
+  const { withinCoverage1Km: _legacy, ...rest } = details;
+  return {
+    ...rest,
+    deliveryFee:
+      typeof details.deliveryFee === 'number' && Number.isFinite(details.deliveryFee)
+        ? Math.max(0, Math.round(details.deliveryFee))
+        : Math.max(0, Math.round(fallbackDeliveryFee)),
+    withinCoverageRadius: coverage,
+  };
+}
+
+/**
+ * Draft order number label before atomic Firestore counter allocation.
+ */
+export function createDraftOrderNumber(serviceType: ServiceType): string {
+  const prefix = serviceType === 'mesa' ? 'M' : serviceType === 'ventana' ? 'V' : 'E';
+  return `${prefix}-NUEVA`;
+}
+
+/**
+ * Returns true if an order still holds a non-final draft/offline placeholder number
+ * and must receive a persisted atomic sequence number from /counters/orders.
+ */
+export function isPendingOrderNumber(orderNumber?: string | null): boolean {
+  if (!orderNumber || typeof orderNumber !== 'string') return true;
+  const trimmed = orderNumber.trim().toUpperCase();
+  if (!trimmed) return true;
+  return trimmed.endsWith('-NUEVA') || /^[MVE]-OFF-/.test(trimmed);
+}
+
+/**
+ * Extracts numeric sequence from historical order numbers such as M-001, V-250,
+ * E-1005, M-10001, or split orders like M-042-B.
+ */
+export function extractSequenceFromOrderNumber(orderNumber?: string | null): number {
+  if (!orderNumber || typeof orderNumber !== 'string') return 0;
+  const match = orderNumber.trim().match(/^[A-Za-z]+-(\d+)(?:-[A-Za-z0-9]+)?$/);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Computes the next strictly monotonic sequence number considering both the
+ * persisted Firestore counter and any historical order numbers.
+ */
+export function computeNextOrderSequence(
+  currentCounterSequence: number | null | undefined,
+  historicalOrderNumbers: Array<string | null | undefined> = []
+): { nextSequence: number; historicalMax: number } {
+  let historicalMax = 0;
+  for (const num of historicalOrderNumbers) {
+    const seq = extractSequenceFromOrderNumber(num);
+    if (seq > historicalMax) historicalMax = seq;
+  }
+  const safeCounter =
+    typeof currentCounterSequence === 'number' && Number.isFinite(currentCounterSequence)
+      ? Math.max(0, Math.floor(currentCounterSequence))
+      : 0;
+  const base = Math.max(safeCounter, historicalMax);
+  return {
+    nextSequence: base + 1,
+    historicalMax,
+  };
+}
 
 /**
  * Resolves FinancialOrderStatus from order fields
@@ -136,9 +259,9 @@ export function computeFinancialStatus(
 }
 
 const VALID_OPERATIONAL_TRANSITIONS: Record<OperationalOrderStatus, OperationalOrderStatus[]> = {
-  draft: ['pending_auth', 'authorized', 'in_preparation', 'cancelled'],
-  pending_auth: ['authorized', 'in_preparation', 'cancelled'],
-  authorized: ['in_preparation', 'ready', 'cancelled'],
+  draft: ['pending_auth', 'authorized', 'in_preparation', 'delivered', 'cancelled'],
+  pending_auth: ['authorized', 'in_preparation', 'delivered', 'cancelled'],
+  authorized: ['in_preparation', 'ready', 'delivered', 'cancelled'],
   in_preparation: ['ready', 'delivered', 'cancelled'],
   ready: ['dispatched', 'delivered', 'cancelled'],
   dispatched: ['delivered', 'cancelled'],
@@ -149,22 +272,20 @@ const VALID_OPERATIONAL_TRANSITIONS: Record<OperationalOrderStatus, OperationalO
 export function canTransitionOperationalStatus(
   from: OperationalOrderStatus,
   to: OperationalOrderStatus,
-  role: UserRole
+  role: UserRole | string
 ): { allowed: boolean; reason?: string } {
+  if (role !== 'admin' && role !== 'colaborador') {
+    return {
+      allowed: false,
+      reason: 'Rol sin acceso operativo. Solo Administrador o Colaborador pueden gestionar comandas.',
+    };
+  }
   if (from === to) return { allowed: true };
   if (from === 'cancelled') {
     return { allowed: false, reason: 'Una comanda anulada no puede cambiar de estado.' };
   }
   if (to === 'cancelled' && role !== 'admin') {
     return { allowed: false, reason: 'Solo un Administrador puede anular comandas.' };
-  }
-  if (role === 'cocina') {
-    const kitchenAllowed =
-      (from === 'authorized' && (to === 'in_preparation' || to === 'ready')) ||
-      (from === 'in_preparation' && to === 'ready');
-    return kitchenAllowed
-      ? { allowed: true }
-      : { allowed: false, reason: 'Cocina solo puede avanzar comandas autorizadas a En Preparación o Lista.' };
   }
   if (!VALID_OPERATIONAL_TRANSITIONS[from]?.includes(to)) {
     return {
@@ -410,8 +531,8 @@ export function isWithinCostaRicaSchedule(
  */
 export const OPERATIONAL_STATUS_LABELS: Record<OperationalOrderStatus, string> = {
   draft: 'Borrador',
-  pending_auth: 'Pendiente Autorizar',
-  authorized: 'Autorizada',
+  pending_auth: 'Por Guardar',
+  authorized: 'Comanda Guardada',
   in_preparation: 'En Preparación',
   ready: 'Lista',
   dispatched: 'Despachada',

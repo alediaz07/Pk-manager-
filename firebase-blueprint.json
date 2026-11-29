@@ -2,12 +2,12 @@
   "entities": {
     "User": {
       "title": "User",
-      "description": "Authorized staff profile with 3-role RBAC for Pollos Karen",
+      "description": "Authorized staff profile with 2-role RBAC (admin, colaborador) for Pollos Karen; historical 'cocina' records preserved without operational access",
       "type": "object",
       "properties": {
         "email": { "type": "string", "maxLength": 128 },
         "displayName": { "type": "string", "maxLength": 100 },
-        "role": { "type": "string", "enum": ["admin", "colaborador", "cocina"] },
+        "role": { "type": "string", "enum": ["admin", "colaborador"] },
         "active": { "type": "boolean" },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
@@ -16,12 +16,12 @@
     },
     "UserInvite": {
       "title": "UserInvite",
-      "description": "Admin-created pre-authorization allowing a Google account to join with a fixed role",
+      "description": "Admin-created pre-authorization allowing a Google account to join as colaborador",
       "type": "object",
       "properties": {
         "email": { "type": "string", "maxLength": 128 },
         "displayName": { "type": "string", "maxLength": 100 },
-        "role": { "type": "string", "enum": ["colaborador", "cocina"] },
+        "role": { "type": "string", "enum": ["colaborador"] },
         "active": { "type": "boolean" },
         "invitedBy": { "type": "string", "maxLength": 100 },
         "createdAt": { "type": "string" }
@@ -118,8 +118,8 @@
       "required": ["orderNumber", "serviceType", "items", "status", "paymentStatus", "subtotal", "serviceCharge", "total"]
     },
     "KitchenOrder": {
-      "title": "KitchenOrder",
-      "description": "Sanitized KDS projection strictly free of prices, totals, or payment details",
+      "title": "KitchenOrder (Historical Archive)",
+      "description": "Retired KDS collection — preserved read-only for Admin; zero new operational reads or writes",
       "type": "object",
       "properties": {
         "orderId": { "type": "string", "maxLength": 64 },
@@ -374,6 +374,18 @@
         "registeredAt": { "type": "string" }
       },
       "required": ["vendor", "purchaseNumber", "purchaseId", "total", "registeredAt"]
+    },
+    "OrderCounter": {
+      "title": "OrderCounter",
+      "description": "Atomic strictly monotonic sequence counter for internal POS order numbering",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "lastSequence": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "initializedFromHistoricalMax": { "type": "number" }
+      },
+      "required": ["id", "lastSequence", "updatedAt"]
     }
   },
   "firestore": {
@@ -384,7 +396,7 @@
     "/products/{productId}": { "schema": "Product", "description": "Menu products" },
     "/tables/{tableId}": { "schema": "Table", "description": "Tables 1-7 and Barra" },
     "/orders/{orderId}": { "schema": "Order", "description": "Restaurant orders" },
-    "/kitchen_orders/{orderId}": { "schema": "KitchenOrder", "description": "Sanitized KDS orders (zero prices)" },
+    "/kitchen_orders/{orderId}": { "schema": "KitchenOrder", "description": "Historical retired KDS archive (Admin read-only, writes disabled)" },
     "/payments/{paymentId}": { "schema": "Payment", "description": "Persistent payment transactions" },
     "/kitchen_tickets/{ticketId}": { "schema": "KitchenTicket", "description": "Thermal print audit" },
     "/cash_registers/{registerId}": { "schema": "CashRegister", "description": "Cash register shifts" },
@@ -398,6 +410,7 @@
     "/operating_expenses/{expenseId}": { "schema": "OperatingExpense", "description": "Operating expenses (admin only)" },
     "/restaurant_config/{configId}": { "schema": "RestaurantConfig", "description": "Operational settings" },
     "/audit_logs/{logId}": { "schema": "AuditLog", "description": "Append-only audit trail" },
-    "/purchase_invoice_locks/{lockId}": { "schema": "PurchaseInvoiceLock", "description": "Anti-duplicate invoice lock" }
+    "/purchase_invoice_locks/{lockId}": { "schema": "PurchaseInvoiceLock", "description": "Anti-duplicate invoice lock" },
+    "/counters/{counterId}": { "schema": "OrderCounter", "description": "Atomic persistent sequence counters (e.g., /counters/orders)" }
   }
 }
